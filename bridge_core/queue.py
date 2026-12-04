@@ -23,6 +23,14 @@ Claim discipline (the rules that keep wake turns from double-answering):
   the send. ``sending`` items are NEVER recycled: the send may or may
   not have been delivered, so they wait for an operator to reconcile
   them rather than risking an automatic duplicate.
+- v4 quarantine: a ``sending`` item past its reconcile deadline
+  (``SENDING_RECONCILE_SECONDS``) is moved to ``quarantined`` by the
+  claim-time sweep. Quarantine is not a recycle — the item is never
+  re-claimed or re-sent and keeps its claim token — but it stops
+  blocking its lane, so one unknown send can no longer stall a whole
+  conversation. A stale send-fence refusal and a twice-rejected send
+  quarantine the item the same way. Only operator transitions move
+  quarantined items again (evidence close, or confirmed send-failed).
 - An item with a recorded reply (``replied_at`` set) is NEVER recycled
   and can never be released or send-failed back to pending, however
   old its claim gets: the reply already went out, so re-waking it
@@ -73,6 +81,18 @@ import time
 DEFAULT_BATCH_SIZE = 5
 DEFAULT_STALE_TTL = 1800.0
 
+#: Seconds after ``mark_sending`` before an unreconciled ``sending``
+#: item is moved to quarantine (v4). Quarantine frees the lane; it
+#: is NOT a recycle — the item is never re-claimed or re-sent, and
+#: only an operator transition (evidence close or confirmed
+#: send-failed) moves it again.
+SENDING_RECONCILE_SECONDS = 600.0
+
+#: Automatic resends after a definitive rejection, per claim
+#: lifecycle (v4, Xizai reinforcement): at most one. A second
+#: rejection quarantines the item for manual handling.
+MAX_AUTO_RESENDS = 1
+
 #: Default age (seconds since intake) after which an unclaimed
 #: group/supergroup item is expired by the claim-time sweep instead
 #: of being woken. Group conversation moves on quickly; a reply to
@@ -112,6 +132,13 @@ DONE = "done"
 #: Statuses that keep a batch in flight (block a further claim on
 #: the same conversation lane).
 IN_FLIGHT = (CLAIMED, SENDING)
+
+#: Quarantined items (v4): a send whose outcome is unknown past its
+#: reconcile deadline, a stale refusal, or a twice-rejected send.
+#: Quarantine is not a queue status that can be claimed and it does
+#: not block its lane; it is a holding area for operator
+#: reconciliation only.
+QUARANTINED = "quarantined"
 
 
 def ensure_state(state: dict) -> dict:
@@ -181,6 +208,10 @@ def enqueue(
         "claimed_at": None,
         "claim_token": None,
         "sending_at": None,
+        "sending_deadline": None,
+        "auto_resends": 0,
+        "quarantine_reason": None,
+        "quarantined_at": None,
         "replied_at": None,
         "reply_message_id": None,
         "done_at": None,
@@ -373,6 +404,9 @@ def claim_batch(
         now=now,
     )
     _recycle_stale(state, stale_ttl, now)
+    # v4: overdue unreconciled sends leave the lane via quarantine
+    # before selection, so one unknown send can never block a lane.
+    quarantine_overdue(state, now=now)
     pending = [
         item
         for item in state["queue"]
@@ -448,26 +482,103 @@ def mark_sending(
         return False
     if item["replied_at"] is not None:
         return False
+    now = _now(now)
     item["status"] = SENDING
-    item["sending_at"] = _now(now)
+    item["sending_at"] = now
+    item["sending_deadline"] = now + SENDING_RECONCILE_SECONDS
+    return True
+
+
+def _sending_deadline(item: dict) -> float | None:
+    """The reconcile deadline for a sending item.
+
+    Legacy items (and hand-edited state) may lack the field; fall
+    back to ``sending_at + SENDING_RECONCILE_SECONDS`` so the
+    quarantine sweep still applies to them.
+    """
+    deadline = item.get("sending_deadline")
+    if deadline is not None:
+        return deadline
+    sending_at = item.get("sending_at")
+    if sending_at is None:
+        return None
+    return sending_at + SENDING_RECONCILE_SECONDS
+
+
+def quarantine_overdue(state: dict, *, now: float | None = None) -> list:
+    """Move overdue unreconciled ``sending`` items to quarantine.
+
+    Quarantine is not a recycle: the item keeps its claim token,
+    its text and its timestamps, is never claimed again, never
+    re-sent, and no longer blocks its lane. Only an operator
+    transition (evidence close or confirmed send-failed) moves it.
+    """
+    ensure_state(state)
+    now = _now(now)
+    moved = []
+    for item in state["queue"]:
+        if item["status"] != SENDING or item["replied_at"] is not None:
+            continue
+        deadline = _sending_deadline(item)
+        if deadline is None or now <= deadline:
+            continue
+        item["status"] = QUARANTINED
+        item["quarantine_reason"] = "send-unknown"
+        item["quarantined_at"] = now
+        moved.append(item)
+    return moved
+
+
+def quarantine_item(
+    state: dict, platform: str, external_id, token, reason: str,
+    *, now: float | None = None,
+) -> bool:
+    """Move an owned claimed/sending item to quarantine (v4).
+
+    Used for the stale refusal (the send fence declines an over-age
+    item) and for a twice-rejected send. The claim token is kept so
+    the operator can still close it (with evidence) or return it to
+    pending with --send-failed using the same token. Refused for
+    items with a recorded reply: those are answered work, and
+    quarantining them could only hide a delivered reply.
+    """
+    item = _owned_item(
+        state, platform, external_id, token, (CLAIMED, SENDING)
+    )
+    if item is None:
+        return False
+    if item["replied_at"] is not None:
+        return False
+    item["status"] = QUARANTINED
+    item["quarantine_reason"] = reason
+    item["quarantined_at"] = _now(now)
     return True
 
 
 def mark_send_failed(
-    state: dict, platform: str, external_id, token, *, now: float | None = None
+    state: dict, platform: str, external_id, token, *, now: float | None = None,
+    auto_retry: bool = False,
 ) -> bool:
-    """Return a ``sending`` item to pending after a DEFINITIVE send
-    failure (the platform API said the send did not go through).
+    """Return a ``sending`` (or quarantined, v4) item to pending after
+    a DEFINITIVE send failure (the platform API said the send did
+    not go through).
 
     This is the only way back from ``sending`` besides ``mark_done``;
     it must never be used when the outcome is merely unknown.
+
+    ``auto_retry`` marks the automatic path (a definitive rejection
+    handled by the send fence): the auto-resend counter is
+    incremented toward the v4 cap. The operator path (default)
+    resets the counter — a human decision starts a fresh cycle.
 
     Refused when a reply is recorded (``replied_at`` set): the item
     sits in ``sending`` until ``mark_done`` even after a successful
     send, and bouncing it back to pending would let a later claim
     answer it a second time.
     """
-    item = _owned_item(state, platform, external_id, token, (SENDING,))
+    item = _owned_item(
+        state, platform, external_id, token, (SENDING, QUARANTINED)
+    )
     if item is None:
         return False
     if item["replied_at"] is not None:
@@ -476,6 +587,13 @@ def mark_send_failed(
     item["claimed_at"] = None
     item["claim_token"] = None
     item["sending_at"] = None
+    item["sending_deadline"] = None
+    item["quarantine_reason"] = None
+    item["quarantined_at"] = None
+    if auto_retry:
+        item["auto_resends"] = item.get("auto_resends", 0) + 1
+    else:
+        item["auto_resends"] = 0
     return True
 
 
@@ -506,11 +624,13 @@ def mark_done(
     items (never sent) and items with a recorded reply need no
     evidence, as before.
     """
-    item = _owned_item(state, platform, external_id, token, IN_FLIGHT)
+    item = _owned_item(
+        state, platform, external_id, token, IN_FLIGHT + (QUARANTINED,)
+    )
     if item is None:
         return False
     if (
-        item["status"] == SENDING
+        item["status"] in (SENDING, QUARANTINED)
         and item["replied_at"] is None
         and not evidence
     ):
@@ -567,11 +687,14 @@ def mark_replied(
         return False
     item["replied_at"] = _now(now)
     item["reply_message_id"] = str(message_id)
+    item["auto_resends"] = 0
     return True
 
 
 def counts(state: dict) -> dict:
-    result = {PENDING: 0, CLAIMED: 0, SENDING: 0, DONE: 0}
+    result = {
+        PENDING: 0, CLAIMED: 0, SENDING: 0, DONE: 0, QUARANTINED: 0,
+    }
     for item in state.get("queue", []):
         result[item["status"]] = result.get(item["status"], 0) + 1
     return result

@@ -83,7 +83,7 @@ operator use. Items closed without a reply only need --done.
 
 State lives in one JSON file managed by ``bridge_core.store``: the core
 queue plus this adapter's keys (``offset``, ``owner_id``, ``group_id``,
-``group_buffer``, ``candidates``, ``candidate_groups``). The state path
+``group_ids``, ``group_buffer``, ``candidates``, ``candidate_groups``). The state path
 is ``$TELEGRAM_BRIDGE_STATE_PATH`` or ``state.json`` beside this file.
 Batch size and stale TTL can be tuned with ``$TELEGRAM_BRIDGE_BATCH_SIZE``
 and ``$TELEGRAM_BRIDGE_STALE_TTL`` (seconds). The pending-expiry sweep
@@ -145,12 +145,12 @@ MAX_REPLY_AGE_ENV = "TELEGRAM_BRIDGE_MAX_REPLY_AGE"
 
 #: Default maximum age (seconds since intake) at which the send
 #: fence still sends a queue reply. Past it, the fence refuses with
-#: stage "stale" and leaves the item claimed: the conversation has
-#: moved on, so the reply would land off-context, but claimed work
-#: is never closed by the fence — it is preserved for reassessment
-#: (a fresh claim, an operator close, or a later send decision).
-#: Operator posts that do not come from the queue never pass
-#: through the fence and are unaffected.
+#: stage "stale" and (v4) moves the item to quarantine: the
+#: conversation has moved on, so the reply would land off-context,
+#: but the work is preserved for reassessment (a consolidated reply
+#: plus a superseded close, or a later send decision) and no longer
+#: blocks its lane by sitting claimed. Operator posts that do not
+#: come from the queue never pass through the fence and are unaffected.
 DEFAULT_MAX_REPLY_AGE = 1800.0
 
 #: Environment variable naming this deployment's bot username, used
@@ -246,6 +246,48 @@ def _bot_username() -> str:
     return raw.strip().lstrip("@").lower()
 
 
+#: Environment variable naming the groups this deployment listens
+#: to, as comma-separated Telegram chat ids. When set, these ids are
+#: merged into the persisted ``group_ids`` list on every load, so a
+#: deployment can listen to several groups (e.g. the project group
+#: plus the tech group) without adopting any other group the bot
+#: happens to be in. When unset, only the adopted ``group_id`` is
+#: listened to, as before. Only ids listed here (or adopted as the
+#: primary group) are ever enqueued; every other group message is
+#: still skipped at intake and the offset still advances past it.
+GROUP_IDS_ENV = "TELEGRAM_BRIDGE_GROUP_IDS"
+
+
+def _env_group_ids() -> list:
+    raw = os.environ.get(GROUP_IDS_ENV, "") or ""
+    ids = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            continue
+        if value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _allowed_group_ids(state: dict) -> list:
+    """Group chat ids this deployment listens to, in order.
+
+    Primary ``group_id`` first, then the persisted ``group_ids``
+    list, then any ids from ``TELEGRAM_BRIDGE_GROUP_IDS``. Duplicates
+    are removed; an empty list means no group is listened to yet.
+    """
+    ids = []
+    for value in [state.get("group_id")] + list(state.get("group_ids") or []) + _env_group_ids():
+        if isinstance(value, int) and value not in ids:
+            ids.append(value)
+    return ids
+
+
 def classify_message(
     text: str,
     *,
@@ -298,6 +340,14 @@ def _max_reply_age():
     return _env_seconds(MAX_REPLY_AGE_ENV, DEFAULT_MAX_REPLY_AGE)
 
 
+#: Environment variable naming a local file holding the bot token.
+#: Pilot fallback: the token sits in the URL path segment
+#: (``/bot{token}/method``), which the vault surrogate secure page
+#: cannot construct, so when this variable is set the token is read
+#: from that file instead of going through the surrogate path.
+TOKEN_FILE_ENV = "TELEGRAM_BOT_TOKEN_FILE"
+
+
 def api(method: str, params: dict, timeout: float = 20.0) -> dict:
     """Call the Telegram Bot API through Muse's credential surrogate.
 
@@ -306,11 +356,18 @@ def api(method: str, params: dict, timeout: float = 20.0) -> dict:
     never exists on this machine and is never printed.
     """
     sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-    from dynamic_credentials import dynamic_credential_entry, read_json_response
+    from dynamic_credentials import read_json_response
 
-    entry = dynamic_credential_entry(CREDENTIAL)
-    surrogate = str(entry["surrogate"]).strip()
-    url = f"https://api.telegram.org/bot{surrogate}/{method}"
+    token_file = os.environ.get(TOKEN_FILE_ENV)
+    if token_file:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        url = f"https://api.telegram.org/bot{token}/{method}"
+    else:
+        from dynamic_credentials import dynamic_credential_entry
+
+        entry = dynamic_credential_entry(CREDENTIAL)
+        surrogate = str(entry["surrogate"]).strip()
+        url = f"https://api.telegram.org/bot{surrogate}/{method}"
     request = urllib.request.Request(
         url,
         data=json.dumps(params).encode("utf-8"),
@@ -344,9 +401,18 @@ def _ensure_adapter_state(state: dict) -> dict:
     state.setdefault("offset", 0)
     state.setdefault("owner_id", None)
     state.setdefault("group_id", None)
+    state.setdefault("group_ids", [])
     state.setdefault("candidates", [])
     state.setdefault("group_buffer", [])
     state.setdefault("candidate_groups", [])
+    # Persist the configured listen list so later runs (even without
+    # the env var) keep listening to the same groups. The primary
+    # group is always first in the list.
+    for value in _env_group_ids():
+        if value not in state["group_ids"]:
+            state["group_ids"].append(value)
+    if state["group_id"] is not None and state["group_id"] not in state["group_ids"]:
+        state["group_ids"].insert(0, state["group_id"])
     return state
 
 
@@ -373,6 +439,12 @@ def ingest(state: dict, result: dict) -> None:
         chat_type = chat.get("type")
         text = message.get("text")
         if sender_id is None or not text:
+            continue
+
+        # 自激防护：跳过本机器人自己发的消息，防止被自己唤醒反复入队。
+        # 用户名取自 TELEGRAM_BRIDGE_BOT_USERNAME 环境变量。
+        sender_username = (sender.get("username") or "").strip().lstrip("@").lower()
+        if sender_username and sender_username == _bot_username():
             continue
 
         if state["owner_id"] is None:
@@ -427,11 +499,18 @@ def ingest(state: dict, result: dict) -> None:
             # Adopt the first group where the owner speaks.
             if state["group_id"] is None and sender_id == state["owner_id"]:
                 state["group_id"] = chat["id"]
-            if chat["id"] != state["group_id"]:
+                if chat["id"] not in state["group_ids"]:
+                    state["group_ids"].insert(0, chat["id"])
+            # Multi-group listening: only chats in the allowed list
+            # are enqueued. Any other group is still skipped at
+            # intake (its offset still advances, so it is not
+            # retried later).
+            if chat["id"] not in _allowed_group_ids(state):
                 continue
             state["group_buffer"].append(
                 {
                     "external_id": str(update["update_id"]),
+                    "chat_id": chat["id"],
                     "sender_name": sender_label(sender),
                     "is_bot": bool(sender.get("is_bot")),
                     "text": text,
@@ -482,10 +561,21 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         # and bypass that item's own age guard. Entries with no
         # record link (legacy buffer entries) are kept — they
         # cannot be tied to expired work.
+        # Context is per-chat: a tech-group wake must not carry
+        # project-group chatter (and vice versa). Legacy buffer
+        # entries carry no chat_id; they belong to the primary
+        # group, so they are kept only for primary-group items.
         context = [
             entry
             for entry in state["group_buffer"]
             if str(entry.get("external_id")) not in expired_ids
+            and (
+                entry.get("chat_id") == item["chat_id"]
+                or (
+                    entry.get("chat_id") is None
+                    and item["chat_id"] == state.get("group_id")
+                )
+            )
         ]
         view["context"] = context[-CONTEXT_TAIL:]
     return view
@@ -548,16 +638,25 @@ def _run_send_command(send_cmd: str, chat_id, text: str):
 
     - ``("sent", id)`` — exit 0 and a message id as the last
       non-empty stdout line.
+    - ``("rejected", None)`` — (v4) the executable reported a
+      definitive non-delivery: its stderr carries a structured
+      ``rejected: <code> <description>`` marker (the platform
+      answered ok:false) or a ``not-sent: <reason>`` marker (the
+      connection was never established, so the request cannot have
+      been delivered). Either is safe to return to pending.
     - ``("unknown", None)`` — the runner timed out or could not be
       started, exited nonzero (including a signal), produced undecodable
       output, or exited 0 without a message id: the send
       may or may not have been delivered, so the item must stay in
       "sending" for reconciliation and never be resent blindly.
+      A bare nonzero exit with no structured marker stays unknown:
+      an exit code alone cannot prove rejection, since remote
+      acceptance may precede a lost response or a local crash.
 
-    The executable contract has no verifiable no-send result. An exit
-    code alone cannot prove rejection: remote acceptance may precede a
-    lost response or a local crash. Confirmed non-delivery uses the
-    separate operator --send-failed path after reconciliation.
+    The executable contract has no verifiable no-send result beyond
+    the structured markers above. Confirmed non-delivery without a
+    marker still uses the separate operator --send-failed path after
+    reconciliation.
     """
     try:
         proc = subprocess.run(
@@ -570,6 +669,14 @@ def _run_send_command(send_cmd: str, chat_id, text: str):
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return "unknown", None
     if proc.returncode != 0:
+        for line in (proc.stderr or "").splitlines():
+            marker = line.strip()
+            if marker.startswith("rejected:") or marker.startswith(
+                "not-sent:"
+            ):
+                return "rejected", None
+            if marker == "send rejected":
+                return "rejected", None
         return "unknown", None
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
@@ -601,16 +708,24 @@ def send_fenced(
     - unknown → the item stays in "sending" (send-unknown) for
       operator reconciliation; it is never resent automatically.
       Only independently verified non-delivery permits an operator
-      to return it to pending with --send-failed.
+      to return it to pending with --send-failed. Past its
+      reconcile deadline the claim-time sweep quarantines it (v4),
+      freeing the lane without resending.
+    - rejected → (v4) the platform definitively refused the send.
+      The item returns to pending for one automatic resend; a
+      second rejection quarantines it for manual handling. The
+      per-claim auto-resend cap is ``queue_core.MAX_AUTO_RESENDS``.
     - stale → the item is older than ``max_reply_age`` (seconds
       since intake; None disables the guard) and has no recorded
       reply. The fence refuses BEFORE marking "sending" or running
-      the send command — and changes nothing: the item stays
-      claimed, with its claim token intact, preserved for
-      reassessment. The fence never closes claimed work, whatever
-      its class. Re-claiming does not change intake time or bypass
-      the age guard. A caller that does not own the claim gets the
-      plain fence refusal instead, stale or not.
+      the send command — and (v4) moves the item to quarantine so
+      it stops blocking its lane: the work is preserved for
+      reassessment (a consolidated reply plus a superseded close,
+      or a later send decision) with its claim token intact. The
+      fence never closes claimed work, whatever its class.
+      Re-claiming does not change intake time or bypass the age
+      guard. A caller that does not own the claim gets the plain
+      fence refusal instead, stale or not.
     """
     # Refuse invalid text before reserving the send. Telegram sendMessage
     # accepts 1-4096 characters, and a rejected empty/oversized reply must
@@ -653,9 +768,13 @@ def send_fenced(
             > max_reply_age
         )
         if stale_owned:
-            # Stale: refuse the send, preserve the work. No state
-            # changes in this transaction — the item stays claimed
-            # under the caller's own token for reassessment.
+            # Stale (v4): refuse the send and move the item to
+            # quarantine, preserving the work and its claim token
+            # for reassessment while freeing its lane. Never close
+            # it here, and never retry the send.
+            queue_core.quarantine_item(
+                state, PLATFORM, target, token, "stale"
+            )
             return {"ok": False, "stage": "stale"}
         fenced = queue_core.mark_sending(state, PLATFORM, target, token)
     if not fenced:
@@ -665,6 +784,24 @@ def send_fenced(
     outcome, message_id = _run_send_command(send_cmd, queued_chat_id, text)
     if outcome == "sent":
         return {"ok": True, "message_id": message_id}
+    if outcome == "rejected":
+        # Definitive non-delivery (v4): one automatic resend per
+        # claim lifecycle; a second rejection quarantines the item
+        # for manual handling instead of looping forever.
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            item = queue_core.find_item(state, PLATFORM, target)
+            if item is None or item["status"] != queue_core.SENDING:
+                return {"ok": False, "stage": "fence"}
+            if item.get("auto_resends", 0) >= queue_core.MAX_AUTO_RESENDS:
+                queue_core.quarantine_item(
+                    state, PLATFORM, target, token, "rejected-twice"
+                )
+                return {"ok": False, "stage": "rejected-quarantined"}
+            queue_core.mark_send_failed(
+                state, PLATFORM, target, token, auto_retry=True
+            )
+        return {"ok": False, "stage": "rejected"}
     return {"ok": False, "stage": "unknown"}
 
 

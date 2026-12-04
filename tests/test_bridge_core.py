@@ -231,8 +231,13 @@ class QueueTests(unittest.TestCase):
 
     def test_p1_sending_item_is_never_recycled_and_blocks_batches(self):
         """P1: an item in 'sending' is never recycled, however old —
-        its send outcome is unknown — and it keeps the batch in
-        flight so nothing else is claimed behind it."""
+        its send outcome is unknown — and it is never re-sent. v4
+        behavior change (design approved 2026-11-29): past its
+        reconcile deadline it moves to quarantine, which frees its
+        lane without recycling it: it keeps its claim token, is
+        never claimed again, and only operator reconciliation
+        (closing it, with the evidence F2 requires for a send-unknown
+        item) moves it."""
         state = {}
         enqueue_n(state, 3)
         batch = queue_core.claim_batch(
@@ -247,18 +252,22 @@ class QueueTests(unittest.TestCase):
         )
         self.assertEqual(sending["status"], queue_core.SENDING)
         self.assertEqual(sending["sending_at"], 1001.0)
-        # Far past the TTL: the unreplied claimed sibling recycles to
-        # pending, but the sending item does not — and it still
-        # blocks any new claim.
-        self.assertIsNone(
-            queue_core.claim_batch(
-                state, batch_size=2, stale_ttl=100.0, now=99999.0
-            )
+        # Far past the TTL and the reconcile deadline: the unreplied
+        # claimed sibling recycles to pending, the sending item
+        # quarantines (never recycled to pending, never re-sent),
+        # and the lane is free for the other items.
+        nxt = queue_core.claim_batch(
+            state, batch_size=2, stale_ttl=100.0, now=99999.0
         )
-        self.assertEqual(sending["status"], queue_core.SENDING)
-        self.assertEqual(sibling["status"], queue_core.PENDING)
+        self.assertEqual(sending["status"], queue_core.QUARANTINED)
+        self.assertEqual(sending["quarantine_reason"], "send-unknown")
+        self.assertEqual(sending["claim_token"], batch["claim_token"])
+        self.assertEqual(
+            {item["external_id"] for item in nxt["items"]},
+            {sibling["external_id"], "1002"},
+        )
         # Operator reconciliation (closing it, with the evidence F2
-        # requires for a send-unknown item) unblocks the queue.
+        # requires for a send-unknown item) works from quarantine.
         self.assertTrue(
             queue_core.mark_done(
                 state, "telegram", sending["external_id"],
@@ -266,13 +275,7 @@ class QueueTests(unittest.TestCase):
                 evidence="history: no reply found in the chat",
             )
         )
-        nxt = queue_core.claim_batch(
-            state, batch_size=2, stale_ttl=100.0, now=100000.0
-        )
-        self.assertEqual(
-            {item["external_id"] for item in nxt["items"]},
-            {sibling["external_id"], "1002"},
-        )
+        self.assertEqual(sending["status"], queue_core.DONE)
 
     def test_p1_mark_sending_requires_ownership(self):
         """P1: mark_sending applies only to a claimed item and only
@@ -1134,7 +1137,11 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertEqual(len(raw["queue"]), total)
             final = queue_core.counts(store.load())
             self.assertEqual(
-                final, {"pending": 0, "claimed": 0, "sending": 0, "done": total}
+                final,
+                {
+                    "pending": 0, "claimed": 0, "sending": 0,
+                    "done": total, "quarantined": 0,
+                },
             )
             # No item was finished by two workers (no double claim).
             seen = []

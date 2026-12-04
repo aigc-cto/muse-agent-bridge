@@ -80,15 +80,18 @@ class TelegramSendValidationTests(unittest.TestCase):
         the maximum reply age is refused at the fence with stage
         "stale" and the send command is never invoked — but the
         fence does NOT close the work. This item is a private
-        (owner DM) request: it stays claimed under the caller's
-        token, with no done marking, preserved for reassessment."""
+        (owner DM) request: v4 moves it to quarantine instead of
+        leaving it claimed, keeping its claim token so it stays
+        available for reassessment (a consolidated reply plus a
+        superseded close) without blocking its lane."""
         with self.store.transaction() as state:
             queue_core.find_item(state, "telegram", 101)["received_at"] -= 7200
         result, sender = self.fenced("123456789")
         self.assertEqual(result, {"ok": False, "stage": "stale"})
         sender.assert_not_called()
         item = self.item()
-        self.assertEqual(item["status"], "claimed")
+        self.assertEqual(item["status"], "quarantined")
+        self.assertEqual(item["quarantine_reason"], "stale")
         self.assertEqual(item["claim_token"], self.token)
         self.assertIsNone(item["sending_at"])
         self.assertIsNone(item["done_at"])
@@ -97,7 +100,8 @@ class TelegramSendValidationTests(unittest.TestCase):
     def test_stale_group_item_is_preserved_for_reassessment(self):
         """Finding 1 for group work: a long-running claimed group
         item past the maximum reply age is refused as stale, and
-        likewise stays claimed and unclosed — never done/expired."""
+        v4 moves it to quarantine (claim token kept) instead of
+        leaving it claimed — never done/expired, lane freed."""
         store = JsonStateStore(Path(self.temp.name) / "group-state.json")
         with store.transaction() as state:
             queue_core.enqueue(
@@ -120,7 +124,8 @@ class TelegramSendValidationTests(unittest.TestCase):
         self.assertEqual(result, {"ok": False, "stage": "stale"})
         sender.assert_not_called()
         item = queue_core.find_item(store.load(), "telegram", 202)
-        self.assertEqual(item["status"], "claimed")
+        self.assertEqual(item["status"], "quarantined")
+        self.assertEqual(item["quarantine_reason"], "stale")
         self.assertEqual(item["claim_token"], token)
         self.assertIsNone(item["done_at"])
         self.assertNotIn("done_reason", item)

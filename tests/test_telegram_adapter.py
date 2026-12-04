@@ -433,16 +433,20 @@ class SendFenceTests(unittest.TestCase):
         self.assertNotEqual(payload["claim_token"], token)
         self.assertEqual(self.call_count(), 1)
 
-    def test_fence_ambiguous_outcome_leaves_sending_and_never_recycles(self):
+    def test_fence_ambiguous_outcome_quarantines_and_frees_lane(self):
         """Exit 0 without a message id is ambiguous: the item stays
-        in sending (send-unknown), a later poll neither recycles it
-        nor claims its lane, and the send is never retried."""
+        in sending (send-unknown) and the send is never retried. v4
+        behavior change (design approved 2026-11-29): once the item
+        is past its reconcile deadline, a later poll moves it to
+        quarantine — never re-claimed, never re-sent — and its lane
+        becomes claimable again, so one unknown send can no longer
+        stall a whole conversation."""
         token = self.claim_dm()
         cmd = self.write_send_cmd("")  # exits 0, prints nothing
         result = self.fenced(cmd, 1, token)
         self.assertEqual(result, {"ok": False, "stage": "unknown"})
         self.assertEqual(self.item(1)["status"], "sending")
-        # Age the item far beyond the stale TTL.
+        # Age the item far beyond the stale TTL and its deadline.
         store = JsonStateStore(self.path)
         with store.transaction() as state:
             item = next(
@@ -450,10 +454,16 @@ class SendFenceTests(unittest.TestCase):
             )
             item["claimed_at"] = 1.0
             item["sending_at"] = 1.0
+            item["sending_deadline"] = 1.0
         fetch = FakeFetch([msg_update(2, OWNER, "private", OWNER, "another")])
-        self.assertIsNone(run_cli(self.path, [], fetch=fetch))
-        self.assertEqual(self.item(1)["status"], "sending")
-        self.assertEqual(self.item(2)["status"], "pending")
+        payload = run_cli(self.path, [], fetch=fetch)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["update_id"], 2)
+        quarantined = self.item(1)
+        self.assertEqual(quarantined["status"], "quarantined")
+        self.assertEqual(quarantined["quarantine_reason"], "send-unknown")
+        self.assertEqual(quarantined["claim_token"], token)
+        self.assertEqual(self.item(2)["status"], "claimed")
         self.assertEqual(self.call_count(), 1)
 
     def test_fence_unstartable_send_command_is_unknown(self):
