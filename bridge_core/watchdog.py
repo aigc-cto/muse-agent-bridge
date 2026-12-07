@@ -34,8 +34,26 @@ line on stderr (the poll script appends it to
 count alerts sent and false positives: a false positive is a
 backlog wave that digests within 30 minutes of its alert.
 
-Same-key sending/quarantine alerts are still suppressed for
-30 minutes; the 24-hour quarantine reminder fires once per item.
+Quarantine noise rules (2026-12-07, item "b", W1 finalised
+295/548, W3 side):
+
+- the quarantine list is never broadcast item-by-item: an alert
+is sent only when the number of *new* quarantined items (not
+seen before) reaches 3. New items below the threshold are
+log-only and accumulate toward it. Seen ids are persisted in
+``watchdog-alerts.json`` under ``quarantine:seen``;
+- on the first run after this change, all currently quarantined
+items are recorded as the baseline (``quarantine:seen`` seeded)
+and never broadcast -- only items quarantined after that can
+trigger an alert;
+- the per-item 24-hour reminder is log-only (once per item per
+day) and folded into the daily summary, never sent on its own;
+- one daily summary is sent at 23:30 CST (first run at/after
+23:30, once per calendar day, date tracked in
+``daily-summary:last-date``). Counts in the summary are
+authoritative from state.json.
+
+Same-key sending alerts are still suppressed for 30 minutes.
 Times are reported in CST (UTC+8), per the team's reporting
 convention.
 """
@@ -62,6 +80,15 @@ QUARANTINE_REMIND_SECONDS = 86400.0
 # Alert bar for a backlog: oldest pending older than this AND the
 # lane stalled (no item in flight). Count alone never alerts.
 BACKLOG_AGE_SECONDS = 1800.0
+# Quarantine alerts (item "b"): broadcast only when this many NEW
+# quarantined items (never seen before) have accumulated.
+QUARANTINE_ALERT_THRESHOLD = 3
+# Daily summary time (CST).
+DAILY_SUMMARY_HOUR = 23
+DAILY_SUMMARY_MINUTE = 30
+# A 24-hour quarantine reminder is logged at most this often per
+# item, and is folded into the daily summary instead of sent.
+QUARANTINE_REMINDER_LOG_SECONDS = 86400.0
 # Below-threshold observations and repeat-suppression notices are
 # logged at most this often per lane/key, so the log stays readable
 # while the poll runs every 10 seconds.
@@ -169,32 +196,24 @@ def check_alerts(state: dict, *, now: float | None = None) -> list:
     quarantined = [
         item for item in queue if item["status"] == queue_core.QUARANTINED
     ]
-    if quarantined:
-        reasons = sorted(
-            {item.get("quarantine_reason") or "?" for item in quarantined}
-        )
-        alerts.append(
-            {
-                "key": "quarantine",
-                "text": (
-                    f"隔离区有 {len(quarantined)} 条待对账"
-                    f"（原因：{'、'.join(reasons)}），请人工对账。"
-                ),
-            }
-        )
-        for item in quarantined:
-            entered = item.get("quarantined_at") or item.get("sending_at")
-            if entered is not None and now - entered > QUARANTINE_REMIND_SECONDS:
-                alerts.append(
-                    {
-                        "key": f"quarantine-reminder:{item['external_id']}",
-                        "text": (
-                            f"隔离条目 "
-                            f"{item['external_id']} 超 24 小时未对账，"
-                            "请人工对账（关闭须凭证据，或确认未发出后退回）。"
-                        ),
-                    }
-                )
+    # No blanket quarantine alert here (item "b"): quarantine is
+    # threshold-gated on *new* items in main(), which owns the
+    # persistent seen-ids. Only the 24-hour reminders are emitted
+    # here, and main() treats them as log-only (folded into the
+    # daily summary, never sent on their own).
+    for item in quarantined:
+        entered = item.get("quarantined_at") or item.get("sending_at")
+        if entered is not None and now - entered > QUARANTINE_REMIND_SECONDS:
+            alerts.append(
+                {
+                    "key": f"quarantine-reminder:{item['external_id']}",
+                    "text": (
+                        f"隔离条目 "
+                        f"{item['external_id']} 超 24 小时未对账，"
+                        "请人工对账（关闭须凭证据，或确认未发出后退回）。"
+                    ),
+                }
+            )
 
     for obs in lane_observations(state, now=now):
         if obs["alert"]:
@@ -209,6 +228,83 @@ def check_alerts(state: dict, *, now: float | None = None) -> list:
                 }
             )
     return alerts
+
+
+def quarantine_item_key(item: dict) -> str:
+    """Stable id for a quarantined item across runs."""
+    return f"{item.get('platform') or 'telegram'}:{item['external_id']}"
+
+
+def quarantined_items(state: dict) -> list:
+    return [
+        item
+        for item in state.get("queue", [])
+        if item["status"] == queue_core.QUARANTINED
+    ]
+
+
+def cst_date(now: float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(now + _CST_OFFSET))
+
+
+def daily_summary_due(now: float, suppression: dict) -> bool:
+    """True on the first run at/after 23:30 CST each calendar day."""
+    cst = time.gmtime(now + _CST_OFFSET)
+    if (cst.tm_hour, cst.tm_min) < (
+        DAILY_SUMMARY_HOUR,
+        DAILY_SUMMARY_MINUTE,
+    ):
+        return False
+    return suppression.get("daily-summary:last-date") != time.strftime(
+        "%Y-%m-%d", cst
+    )
+
+
+def build_daily_summary(state: dict, *, now: float | None = None) -> str:
+    """One daily rollup; counts authoritative from state.json.
+
+    Pure function of the state, so tests and the 23:30 verification
+    can drive it directly.
+    """
+    now = time.time() if now is None else now
+    queue = state.get("queue", [])
+    pending = [i for i in queue if i["status"] == queue_core.PENDING]
+    in_flight = [
+        i for i in queue if i["status"] in queue_core.IN_FLIGHT
+    ]
+    sending = [i for i in queue if i["status"] == queue_core.SENDING]
+    quarantined = quarantined_items(state)
+    lines = [f"桥每日汇总 {cst_date(now)} 23:30 CST"]
+    by_lane: dict = {}
+    for item in pending:
+        by_lane.setdefault(item["chat_id"], []).append(item)
+    if by_lane:
+        parts = []
+        for chat_id, items in sorted(by_lane.items(), key=lambda kv: str(kv[0])):
+            oldest = min(items, key=lambda i: i.get("received_at") or 0)
+            parts.append(
+                f"{chat_id}：{len(items)} 条，最老 "
+                f"{_age_minutes(now, oldest.get('received_at'))} 分钟"
+            )
+        lines.append("待处理 " + "；".join(parts))
+    else:
+        lines.append("待处理 0 条")
+    lines.append(f"在途 {len(in_flight)} 条，发送未对账 {len(sending)} 条")
+    if quarantined:
+        details = []
+        for item in sorted(
+            quarantined, key=lambda i: str(i["external_id"])
+        ):
+            entered = item.get("quarantined_at") or item.get("sending_at")
+            age_h = _age_minutes(now, entered) // 60
+            flag = "超24h" if age_h >= 24 else f"{age_h}h"
+            details.append(
+                f"{item['external_id']}（{item.get('quarantine_reason') or '?'}，{flag}）"
+            )
+        lines.append(f"隔离区 {len(quarantined)} 条：" + "、".join(details))
+    else:
+        lines.append("隔离区 0 条")
+    return "\n".join(lines)
 
 
 def _suppression_path(state_path: Path) -> Path:
@@ -292,6 +388,14 @@ def main(argv=None) -> int:
     }
     suppression_path = _suppression_path(state_path)
     suppression = _load_suppression(suppression_path)
+    changed = False
+    # Legacy migration: the pre-"b" quarantine key held a float
+    # timestamp (30-minute cooldown, broadcast on every run while
+    # any item was quarantined). That broadcast is gone; drop the
+    # key so it never fires again.
+    if "quarantine" in suppression:
+        del suppression["quarantine"]
+        changed = True
     # Legacy migration: backlog keys used to hold a float timestamp
     # (30-minute suppression). Wave semantics replaced that in
     # 2026-12-04; a stale float is not an open wave.
@@ -301,7 +405,62 @@ def main(argv=None) -> int:
         if k.startswith("backlog:") and isinstance(v, (int, float))
     ]:
         del suppression[key]
-    changed = False
+        changed = True
+
+    # Quarantine threshold (item "b"): broadcast only when NEW
+    # quarantined items (never seen before) reach 3. Below the
+    # threshold the new items are log-only and accumulate toward
+    # it -- they are NOT marked seen, so a later item can push
+    # the batch over the bar. First run seeds the baseline.
+    quarantined = quarantined_items(state)
+    current_keys = {quarantine_item_key(i) for i in quarantined}
+    if "quarantine:seen" not in suppression:
+        seen = set(current_keys)
+        suppression["quarantine:seen"] = sorted(seen)
+        print(
+            f"WATCHDOG quarantine-baseline count={len(seen)}",
+            file=sys.stderr,
+        )
+        changed = True
+    else:
+        seen = set(suppression.get("quarantine:seen") or [])
+        # Prune ids that left quarantine, so the record stays bounded.
+        seen &= current_keys
+        new_items = [
+            item
+            for item in quarantined
+            if quarantine_item_key(item) not in seen
+        ]
+        if len(new_items) >= QUARANTINE_ALERT_THRESHOLD:
+            reasons = sorted(
+                {i.get("quarantine_reason") or "?" for i in new_items}
+            )
+            ids = "、".join(str(i["external_id"]) for i in new_items)
+            text = (
+                f"隔离区新增 {len(new_items)} 条待对账：{ids}"
+                f"（原因：{'、'.join(reasons)}），请人工对账。"
+            )
+            if send_alert(send_cmd, chat_id, text):
+                seen |= {quarantine_item_key(i) for i in new_items}
+                print(
+                    f"WATCHDOG alert-sent key=quarantine "
+                    f"new={len(new_items)} ids={ids}",
+                    file=sys.stderr,
+                )
+                changed = True
+        elif new_items:
+            ids = "、".join(str(i["external_id"]) for i in new_items)
+            if _log_throttled(
+                suppression,
+                "log:quarantine:log-only",
+                f"WATCHDOG quarantine-log-only new={len(new_items)} "
+                f"ids={ids} threshold={QUARANTINE_ALERT_THRESHOLD}",
+                now=now,
+            ):
+                changed = True
+    if suppression.get("quarantine:seen") != sorted(seen):
+        suppression["quarantine:seen"] = sorted(seen)
+        changed = True
 
     # Backlog waves: one alert per wave; close the wave once the lane
     # is digesting again (or the oldest drops under 30 minutes).
@@ -388,16 +547,23 @@ def main(argv=None) -> int:
                 sent_any = True
                 changed = True
         elif key.startswith("quarantine-reminder:"):
-            if suppression.get(key):
+            # Item "b": the 24-hour reminder is log-only (once per
+            # item per day) and folded into the daily summary; it
+            # is never sent on its own. Any pre-"b" sent-marker for
+            # this key is ignored.
+            item_id = key.split(":", 1)[1]
+            log_key = f"log:quarantine-reminder:{item_id}"
+            last = suppression.get(log_key)
+            if isinstance(last, (int, float)) and (
+                now - last < QUARANTINE_REMINDER_LOG_SECONDS
+            ):
                 continue
-            if send_alert(send_cmd, chat_id, alert["text"]):
-                suppression[key] = now
-                print(
-                    f"WATCHDOG alert-sent key={key}",
-                    file=sys.stderr,
-                )
-                sent_any = True
-                changed = True
+            print(
+                f"WATCHDOG quarantine-reminder-log-only key={key}",
+                file=sys.stderr,
+            )
+            suppression[log_key] = now
+            changed = True
         else:
             if now - float(suppression.get(key, 0) or 0) < SUPPRESSION_SECONDS:
                 if _log_throttled(
@@ -416,6 +582,18 @@ def main(argv=None) -> int:
                 )
                 sent_any = True
                 changed = True
+    # Daily summary (item "b"): one rollup at 23:30 CST, first run
+    # at/after 23:30 each calendar day. Counts come from state.json.
+    if daily_summary_due(now, suppression):
+        summary = build_daily_summary(state, now=now)
+        if send_alert(send_cmd, chat_id, summary):
+            suppression["daily-summary:last-date"] = cst_date(now)
+            print(
+                "WATCHDOG daily-summary-sent "
+                f"date={cst_date(now)}",
+                file=sys.stderr,
+            )
+            changed = True
     if changed:
         _save_suppression(suppression_path, suppression)
     return 0

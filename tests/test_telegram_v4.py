@@ -10,6 +10,7 @@ import stat
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -390,7 +391,9 @@ class WatchdogTests(unittest.TestCase):
             )
         state = self.store.load()
         keys = [a["key"] for a in watchdog.check_alerts(state, now=now)]
-        self.assertIn("quarantine", keys)
+        # Item "b": no blanket quarantine broadcast any more; the
+        # 24-hour reminder is still emitted (main() logs it only).
+        self.assertNotIn("quarantine", keys)
         self.assertIn("quarantine-reminder:9", keys)
 
     def test_main_sends_once_then_suppresses(self):
@@ -463,6 +466,131 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(
             self.log.read_text(encoding="utf-8").count("积压"), 2
         )
+
+    def _quarantine_item(self, external_id, *, reason="stale", at=None):
+        """Enqueue, claim, send and quarantine one item."""
+        now = time.time() if at is None else at
+        with self.store.transaction() as state:
+            queue_core.enqueue(
+                state, platform="telegram", external_id=external_id,
+                chat_id=100, chat_type="supergroup", sender_id=7,
+                text="x",
+            )
+            batch = queue_core.claim_batch(state, platform="telegram")
+            queue_core.mark_sending(
+                state, "telegram", external_id, batch["claim_token"]
+            )
+            queue_core.quarantine_item(
+                state, "telegram", external_id, batch["claim_token"],
+                reason, now=now,
+            )
+
+    def _watchdog_env(self):
+        return {
+            watchdog.STATE_PATH_ENV: str(self.path),
+            watchdog.SEND_CMD_ENV: self.sender,
+            watchdog.TECH_CHAT_ENV: "-1005682525420",
+        }
+
+    def test_quarantine_baseline_never_broadcast(self):
+        # First run seeds the baseline: existing quarantined items
+        # are recorded, never sent.
+        self._quarantine_item(1)
+        self._quarantine_item(2)
+        with mock.patch.dict(os.environ, self._watchdog_env()):
+            self.assertEqual(watchdog.main(), 0)
+        self.assertFalse(self.log.exists())
+        suppression = json.loads(
+            (self.dir / "watchdog-alerts.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            suppression["quarantine:seen"], ["telegram:1", "telegram:2"]
+        )
+
+    def test_quarantine_threshold_needs_three_new(self):
+        self._quarantine_item(1)
+        env = self._watchdog_env()
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(watchdog.main(), 0)
+        self.assertFalse(self.log.exists())
+
+        # One new item: log-only, no send.
+        self._quarantine_item(2)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(watchdog.main(), 0)
+        self.assertFalse(self.log.exists())
+        # Second new item: still below threshold, no send.
+        self._quarantine_item(3)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(watchdog.main(), 0)
+        self.assertFalse(self.log.exists())
+        # Third new item: one broadcast listing all three new ids.
+        self._quarantine_item(4)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(watchdog.main(), 0)
+        sent = self.log.read_text(encoding="utf-8")
+        self.assertIn("隔离区新增 3 条待对账", sent)
+        self.assertIn("2、3、4", sent)
+        self.assertEqual(sent.count("隔离区新增"), 1)
+        # Same state again: nothing more is sent.
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(watchdog.main(), 0)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), sent)
+
+    def test_quarantine_reminder_is_log_only(self):
+        import io
+        from contextlib import redirect_stderr
+
+        self._quarantine_item(9, reason="send-unknown")
+        # Age the item past 24 hours so the reminder fires.
+        with self.store.transaction() as state:
+            item = queue_core.find_item(state, "telegram", 9)
+            item["quarantined_at"] = time.time() - 90000
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self._watchdog_env()):
+            with redirect_stderr(err):
+                self.assertEqual(watchdog.main(), 0)
+        self.assertFalse(self.log.exists())
+        self.assertIn(
+            "quarantine-reminder-log-only key=quarantine-reminder:9",
+            err.getvalue(),
+        )
+
+    def test_daily_summary_due_only_after_2330_cst(self):
+        # 23:29 CST: not due. 23:30 CST: due. Same day again: not due.
+        day = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        before = datetime(2026, 12, 7, 15, 29, tzinfo=timezone.utc)
+        at = datetime(2026, 12, 7, 15, 30, tzinfo=timezone.utc)
+        self.assertFalse(
+            watchdog.daily_summary_due(before.timestamp(), {})
+        )
+        self.assertTrue(watchdog.daily_summary_due(at.timestamp(), {}))
+        self.assertFalse(
+            watchdog.daily_summary_due(
+                at.timestamp(), {"daily-summary:last-date": "2026-12-07"}
+            )
+        )
+
+    def test_daily_summary_sent_once(self):
+        frozen = datetime(
+            2026, 12, 7, 15, 31, tzinfo=timezone.utc
+        ).timestamp()  # 23:31 CST
+        self._quarantine_item(1, at=frozen - 3600)
+        env = self._watchdog_env()
+        with mock.patch("time.time", return_value=frozen):
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(watchdog.main(), 0)
+        sent = self.log.read_text(encoding="utf-8")
+        self.assertEqual(sent.count("桥每日汇总"), 1)
+        self.assertIn("2026-12-07 23:30 CST", sent)
+        self.assertIn("隔离区 1 条", sent)
+        # Second run at the same frozen time: no duplicate summary.
+        with mock.patch("time.time", return_value=frozen):
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(watchdog.main(), 0)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), sent)
 
 
 if __name__ == "__main__":
