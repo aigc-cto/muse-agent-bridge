@@ -269,6 +269,29 @@ the same refusal. The operator's path is:
    a stale-send override. A woken turn that hits `stage: "stale"`
    likewise leaves the item and its claim token intact for reassessment.
 
+**Closing quarantined items (operator procedure, 2026-12-07,
+W1 finalised 408/409).** Items that land in quarantine (`stale`,
+`send-unknown`, `rejected-quarantined`) are closed one by one with
+the existing `--done` -- no new close entry point exists, and none
+will be added:
+
+1. Reconcile the item first: find the evidence that its content no
+   longer needs a reply -- a covering reply's message id (close with
+   reason `superseded` and that id as evidence), or an independently
+   verified record that the send never went out.
+2. Close with the item's own claim token:
+   `--done <update id> <claim token> <reason> <evidence>`. A token
+   from another batch is refused (`{"ok": false}`) and changes
+   nothing.
+3. An item with no evidence is not force-closed: supplement the
+   evidence first, then close. A bare reason is refused for
+   `sending` items with no reply record (see CLI above).
+4. Repeat alerts for a batch already closed verbally are treated as
+   closed: handle them silently and do not re-close them.
+5. A verbal close in the group chat does not change `state.json` --
+   only `--done` does. Until `--done` succeeds, the item stays
+   quarantined and keeps counting in the daily summary.
+
 ### Environment variables
 
 | Variable | Meaning | Default |
