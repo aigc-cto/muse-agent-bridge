@@ -501,15 +501,16 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
 
     With "get all group messages" enabled the gateway delivers every
     group message (including @-mentions) as GROUP_MESSAGE_CREATE, not
-    GROUP_AT_MESSAGE_CREATE. The watch-only rule for non-@ messages was
-    lifted by 涛爸 2026-12-10: every human group message is now
-    enqueued and answered, @ or not (requiring @ every time is bad UX).
-    Addressing is detected by @ (is_you) or by the bot's name
-    ("小平安") in the text. Bot senders are stricter: bot-to-bot is
-    always @, so a message from another bot without @ is dropped.
-    ``mentions`` carries the @-mentioned users; the bot's own entry has
-    is_you=true (its id here is the group member_openid, NOT the READY
-    user id). Falls back to scanning the content for the <@!id> marker.
+    GROUP_AT_MESSAGE_CREATE. Addressing is @-only (涛爸 2026-12-10
+    新规，全线走 @ 路线）：a group message is only enqueued when it
+    @-mentions the bot. No @ means no reply, even for general chatter
+    or a bare name mention ("小平安") — that is the point of the rule:
+    the bot never butts into a conversation it was not called into.
+    涛爸 adapts his own habit to @ every time; other bots follow the
+    same rule. ``mentions`` carries the @-mentioned users; the bot's
+    own entry has is_you=true (its id here is the group member_openid,
+    NOT the READY user id). Falls back to scanning the content for
+    the <@!id> marker.
     Returns the new item, or None.
     """
     _ensure_adapter_state(state)
@@ -519,38 +520,27 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
           f"content={data.get('content')!r} bot_id={bot_id}", flush=True)
     content0 = data.get("content") or ""
-    if bot_id:
+    # is_you needs no bot_id: the gateway marks the bot's own mention
+    # with is_you=true regardless of whether we know our id yet.
+    for entry in data.get("mentions") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("is_you") is True:
+            mentioned = True
+            break
+    if bot_id and not mentioned:
         for entry in data.get("mentions") or []:
             if not isinstance(entry, dict):
                 continue
-            # The gateway marks the bot's own mention with is_you=true;
-            # its id here is the group member_openid, NOT the READY
-            # user id, so the id alone does not identify the bot.
-            if entry.get("is_you") is True:
-                mentioned = True
-                break
             if str(entry.get("id")) == str(bot_id):
                 mentioned = True
                 break
         if not mentioned:
             if f"<@!{bot_id}>" in content0 or f"<@{bot_id}>" in content0:
                 mentioned = True
-    # Human senders: no @ needed. A message that names the bot
-    # ("小平安") counts as talking to it. Bot senders must @ every
-    # time (bot-to-bot is always @); a bot message without @ is not
-    # for us and is dropped.
-    author = data.get("author") or {}
-    if not mentioned and "小平安" in content0:
-        mentioned = True
-    # A human message that @-mentions someone else (and not the bot)
-    # is a conversation with that person, not with the bot. Do not
-    # butt in (2026-12-10 涛爸: "为什么我和曦仔对话，你也要接话").
-    # General chatter with no @ at all still gets a reply. Only
-    # applies when bot_id is known (so the mention scan ran); with
-    # no bot_id we cannot tell the bot is not among the mentions.
-    if bot_id and not mentioned and (data.get("mentions") or []):
-        return None
-    if author.get("bot") and not mentioned:
+    # @-only (涛爸 2026-12-10 新规）: no @ means not for us, human or
+    # bot, chatter or name mention. The bot stays silent unless called.
+    if not mentioned:
         return None
     # Strip the leading <@member_openid> marker so the queued text is
     # just what the user typed.
