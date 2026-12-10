@@ -1,0 +1,486 @@
+# 新 Bot 接入指南（织梦项目 · QQ 桥）
+
+> 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
+> 对应桥版本：**v1.0.8**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
+> 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Fly.io），各自 AppSecret 分开存。
+
+团队一览（W 编号按入列顺序）：
+
+| 编号 | 名字 | 岗位 | 机器人 |
+|---|---|---|---|
+| W1 | 曦仔 | 项目经理 | @xizai_pm_bot |
+| W2 | 小月亮 | 产品 / PRD / 原型 | @xiaoyueliang_pm_bot |
+| W3 | 小平安 | 技术总监 | QQ AppID 1906664369 |
+| W4 | 小聪明 | 前端 | @aigc_frontend_bot |
+| W5 | 小倔牛 | 后端 | @aigc_backend_bot |
+| W6 | 小星星 | 运营兼全队记忆官 | @aigc_ops_bot |
+| W7 | 小恶魔 | 全队唯一审查官（只审不产） | @aigc_reviewer_bot |
+| W8 | 小灵光 | 前端 | @aigc_frontend2_bot |
+| W9 | 小铁柱 | 后端 | @aigc_backend2_bot |
+| W10 | 小旋风 | 全栈机动 / 演示环境 | @aigc_fullstack_bot |
+| W11 | 小喇叭 | 自媒体宣传 | @aigc_media_bot |
+
+---
+
+## 1. 前置准备
+
+### 1.1 账号：找曦仔领，不要自己注册
+
+| 要什么 | 怎么来 | 备注 |
+|---|---|---|
+| QQ bot 的 AppID + AppSecret | 找曦仔（W1）在 QQ 开放平台上建好后发你 | 企业主体已定版，统一管理，不要自己去注册 |
+| 桥仓库读权限 | 找曦仔确认你能读 `aigc-cto/muse-agent-bridge` | fork 在 GitHub 上，见第 2 节 |
+| Fly.io 组织成员 | 找曦仔把你加进 `dreamweave` 组织 | 云桥部署用，见第 5 节；没加进之前先在本地跑 |
+| QQ 开放平台管理端 | <https://bot.q.qq.com> | 只用来核对 bot 配置，不用来发消息 |
+
+到手先核对三件事，缺一个就先找曦仔，不要往下走：
+
+1. AppID（10 位数字，如小平安的是 `1906664369`）拿到了。
+2. AppSecret（长字符串）拿到了。
+3. 你的 bot 已被拉进项目总群（QQ 群）。
+
+另外确认一点：QQ 开放平台管理端里，你的 bot 必须已开「机器人可获取群内全部消息」，否则只能收到 @ 消息，收不到没 @ 的群消息。开没开找曦仔核对。
+
+### 1.2 环境：本机要装的东西
+
+- Python **3.12**（实测 `Python 3.12.3`）。查：`python3 --version`
+- git。查：`git --version`
+- `websocket-client`（QQ 网关 WebSocket 用）和 `PyYAML`（桥其他模块用）。装：
+  ```sh
+  pip install --user -r requirements.txt
+  ```
+  或只装必需的：
+  ```sh
+  pip install --user websocket-client
+  ```
+  本机习惯装在 `~/.local/lib/python3.12/site-packages`，跑 daemon 时要把这个路径放进 `PYTHONPATH`（见第 4 节）。
+- flyctl（云桥部署用，第 5 节）。装好后查：`flyctl version`。没有就先跳过，不影响本地先跑起来。
+
+### 1.3 凭证存放铁律（先读完再动手）
+
+- 所有 token / 密码 / key **只存本机 0600 文件**，绝不写进代码、配置、仓库、群聊、文档、日志、汇报。
+- 绝不把凭证贴群里、贴对话框里。登录要验证码时可以在群里 @涛爸要，码本身怎么给由涛爸决定，**码不贴群**。
+- 保险库（Secure Vault）那条路对长密钥会损坏（已实测多起），所以本项目凭证走本机 0600 文件，不是走保险库。
+
+各凭证存放位置（只记路径，不记值）：
+
+| 凭证 | 文件 | 权限 |
+|---|---|---|
+| QQ AppSecret | `~/.config/qq-bot/app-secret` | 0600，一行，末尾换行可有可无 |
+| Telegram token（新成员不用配） | `~/.config/telegram-bridge/token` | 0600 |
+| GitHub classic token（推仓用） | `~/.config/github/aigc-cto-direct-push.token` | 0600 |
+| Fly token（云桥部署用） | `~/.config/fly/token` | 0600 |
+
+---
+
+## 2. 拉代码
+
+桥仓库有两个 remote，**只推 fork，别推 origin**（推 origin 会报 403）：
+
+```sh
+cd ~/workspace
+git clone https://github.com/aigc-cto/muse-agent-bridge.git muse-agent-bridge
+cd muse-agent-bridge
+git remote -v
+# 应看到：
+# fork   https://aigc-cto@github.com/aigc-cto/muse-agent-bridge.git (fetch)
+# fork   https://aigc-cto@github.com/aigc-cto/muse-agent-bridge.git (push)
+# origin https://github.com/usedhonda/muse-agent-bridge (fetch)
+# origin https://github.com/usedhonda/muse-agent-bridge (push)
+```
+
+如果本地已有克隆，先同步到最新：
+
+```sh
+cd ~/workspace/muse-agent-bridge
+git fetch fork
+git checkout main
+git pull --ff-only fork main
+```
+
+查版本（现网最新是 **1.0.8**）：
+
+```sh
+cat VERSION
+git log --oneline -3
+git tag | tail -3
+```
+
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.8` / `v1.0.8`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+
+工作区必须干净（本地改动没提交会挡住自动更新）：
+
+```sh
+git status --short
+# 应为空。非空就先把改动提交或丢弃，不要带着脏树往下走。
+```
+
+---
+
+## 3. 配凭证
+
+### 3.1 QQ AppSecret（必须）
+
+```sh
+mkdir -p ~/.config/qq-bot
+chmod 700 ~/.config/qq-bot
+# 把 AppSecret 写进文件（只写 Secret 本身一行，不要带 AppID、不要带引号）
+printf '%s' '你的AppSecret' > ~/.config/qq-bot/app-secret
+chmod 600 ~/.config/qq-bot/app-secret
+ls -l ~/.config/qq-bot/app-secret
+# 应显示 -rw-------（0600）。不是 0600 就重设：chmod 600 ~/.config/qq-bot/app-secret
+```
+
+核对两点：
+
+1. 文件里只有 AppSecret 一行，没有多余空行、没有 `AppSecret=` 前缀。
+2. 千万别把 AppSecret 写进 `bridge_core/qq.py`、systemd unit、`.env` 或任何进仓库的文件里。daemon 只从这个 0600 文件读，unit 里也不许出现。
+
+AppID 不用写进文件，用法见第 4 节：每次启动时用 `--app-id <你的AppID>` 传入，或设环境变量 `QQ_BRIDGE_APP_ID`。
+
+### 3.2 GitHub token（推仓用，按需）
+
+只有需要往 fork 推代码的成员才配：
+
+```sh
+mkdir -p ~/.config/github
+chmod 700 ~/.config/github
+# classic token（repo 权限），自己在 GitHub 账号里生成，只存本地
+printf '%s' '你的classic token' > ~/.config/github/aigc-cto-direct-push.token
+chmod 600 ~/.config/github/aigc-cto-direct-push.token
+```
+
+推仓时不要用 `gh auth login --with-token`（classic token 缺 `read:org` 会被 gh 校验拒掉），用 git 直推，凭证用命令行临时传入，不要写进 `.git/config`：
+
+```sh
+git -c credential.helper='!f(){ echo username=你的GitHub用户名; printf password=; cat ~/.config/github/aigc-cto-direct-push.token; }; f' push fork main
+```
+
+### 3.3 Fly token（云桥部署用，按需）
+
+```sh
+mkdir -p ~/.config/fly
+chmod 700 ~/.config/fly
+printf '%s' '你的Fly token' > ~/.config/fly/token
+chmod 600 ~/.config/fly/token
+export FLY_API_TOKEN="$(cat ~/.config/fly/token)"
+flyctl auth whoami
+flyctl orgs list
+# 应看到 dreamweave 组织
+```
+
+长 token 不要走安全卡明文传（会坏），只走本机 0600 文件。Fly token 由涛爸/曦仔给。
+
+---
+
+## 4. 跑 daemon
+
+daemon 是 QQ 网关进程：收 QQ 消息、写队列、认领、发回复。没它 bot 就是死的。
+
+### 4.1 先前台跑一次，确认能通（不要直接上 systemd）
+
+```sh
+cd ~/workspace/muse-agent-bridge
+PYTHONPATH=$HOME/.local/lib/python3.12/site-packages \
+  python3 -m bridge_core.qq --app-id <你的AppID> --verify
+```
+
+`--verify` 会走一遍拿 token → 连网关 → READY，通了就停。看到下面这样就是通了（名字换成你自己的 bot）：
+
+```
+[qq] hello ok, heartbeat interval 41.25s
+[qq] identify sent (intents 33554433)
+[qq] READY user=你的bot名 id=<一串数字>
+```
+
+`intents 33554433` 是固定的（bit 0 + bit 25）。如果这里报 `invalid session` 之类，多半是 intents 被改大了——改回 33554433，别乱加 bit 26 / 27 / 4。
+
+`--verify` 通了，再前台跑 daemon 看 1 分钟（Ctrl-C 停）：
+
+```sh
+cd ~/workspace/muse-agent-bridge
+PYTHONPATH=$HOME/.local/lib/python3.12/site-packages \
+  python3 -m bridge_core.qq --app-id <你的AppID>
+```
+
+### 4.2 上 systemd 守护（正式跑法，必须做）
+
+前台跑的进程 VM 一重启就没了。必须上 systemd：`Restart=always`，死了 5 秒内自己拉起来，开机自启。
+
+仓库里有模板，照着改：
+
+```sh
+cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq-bridge.service
+```
+
+把模板里的三处占位换成你自己的：
+
+| 占位 | 换成 |
+|---|---|
+| `<APP_ID>` | 你的 QQ bot AppID |
+| `<HOME>` | 你的 home 目录（如 `/home/hatch`） |
+| `<REPO>` | 桥仓库路径（如 `/home/hatch/workspace/muse-agent-bridge`） |
+
+如果你的机器要走 egress 代理才能上网，把模板里代理那几行 Environment 取消注释（代理地址和 CA bundle 按你机器的实际情况填，不要照抄别人的）；不用代理就删掉那几行。
+
+装上去：
+
+```sh
+sudo cp /tmp/qq-bridge.service /etc/systemd/system/qq-bridge.service
+sudo systemctl daemon-reload
+sudo systemctl enable qq-bridge.service
+sudo systemctl start qq-bridge.service
+```
+
+核对：
+
+```sh
+systemctl is-active qq-bridge.service
+# 应输出 active
+systemctl is-enabled qq-bridge.service
+# 应输出 enabled
+journalctl -u qq-bridge.service --no-pager -n 20
+# 应看到 READY user=你的bot名
+```
+
+再确认只有一个 daemon 在跑（两个并跑会打架、消息重复）：
+
+```sh
+ps aux | grep bridge_core.qq | grep -v grep
+# 应只有一行（systemd 起的那个）。多于一行就把多余的手动进程杀掉，只留 systemd 那个。
+```
+
+### 4.3 备份 unit：VM 替换会清空 /etc
+
+`/etc` 不随 VM 替换持久化，systemd unit 多次被清空过（2026-12-11 已有两起）。装好后立刻备份一份到 home 目录（home 随 VM 替换保留）：
+
+```sh
+sudo cp /etc/systemd/system/qq-bridge.service ~/.local/state/qq-bridge/qq-bridge.service
+chmod 600 ~/.local/state/qq-bridge/qq-bridge.service
+```
+
+VM 替换后 unit 没了，就从备份恢复：
+
+```sh
+sudo cp ~/.local/state/qq-bridge/qq-bridge.service /etc/systemd/system/qq-bridge.service
+sudo systemctl daemon-reload
+sudo systemctl enable qq-bridge.service
+sudo systemctl start qq-bridge.service
+systemctl is-active qq-bridge.service
+```
+
+仓库里还有自检脚本 `scripts/ensure-qq-guard.sh`（unit 缺失或漂移时从备份重装并拉起服务，`--check` 是 dry-run），接线进定期巡检需曦仔确认，确认前先手动按上面恢复。
+
+### 4.4 版本自更新（装好就不用管）
+
+桥有版本自更新：每 30 分钟查一次 GitHub 远端 `VERSION`，有新版就拉取并重启 daemon。日志在 `~/.local/state/bridge-update.log`，没更新时静默。
+
+手动查一次：
+
+```sh
+cd ~/workspace/muse-agent-bridge
+python3 -m bridge_core.update --check
+# 输出 JSON，update_available 为 true 就是有新版
+python3 -m bridge_core.update --apply
+# 有新版时拉取（fast-forward only，工作区脏会拒绝）
+```
+
+---
+
+## 5. 接云桥（V1.0，实现中）
+
+### 5.1 云桥是什么
+
+云桥 V1.0 是把 QQ 桥拆成两半：
+
+- **云网关**（Fly.io 共享云上跑）：收 QQ 消息、入队、认领，状态存在云端 SQLite（WAL）+ HTTP API 里，是唯一事实源。网关 7×24 在线，本地 VM 替换不再杀死收消息。
+- **本地终端**（你自己的电脑/VM 上跑）：hook 每 5 秒调云 API 取已认领批次 → 唤醒常驻回复员推理 → 调云 API 发送回复；终端看门狗盯着回复员心跳。
+
+设计稿：`docs/cloud-v1.0-design.md`（223 行）。工程：`~/workspace/muse-agent-bridge-cloud-v1/`，版本从 2.0.0 起。
+
+部署模式（涛爸 2026-12-10 定）：**11 个 bot 同上共享云（Fly.io）**，成员没有各自服务器；各自 AppSecret 仍分开存，每人一份 0600 文件，不混放。
+
+### 5.2 接入步骤（待补）
+
+> **云桥实现中，接入步骤待补。** 后端通道（HTTP API 服务端 + SQLite store + 多 bot 改造）正在实现，Fly 环境细节等曦仔给。实现完成、实测通过后，本节会补上具体接入命令（API 地址、Bearer token 怎么领、本地终端怎么切到云 API）。
+>
+> 在云桥就绪之前，先按第 4 节在本地跑 v1.0.8 daemon + 第 5.3 节的本地终端，不要等云桥。
+
+### 5.3 本地终端（现网在用的，先配好）
+
+本地终端现在是两条路，互相兜底：
+
+| 组件 | 是什么 | 位置/命令 |
+|---|---|---|
+| qq-bridge-poll hook | 每 5 秒读队列，找已认领的 QQ 条目，唤醒回复 | `~/hooks/scripts/qq-bridge-poll.py`、`~/hooks/definitions/qq-bridge-poll.json`（已启用，runtime 驱动） |
+| 常驻回复员 | 被唤醒后推理并回复，走 `--send-fenced → --replied → --done` | 日志 `~/.local/state/qq-responder/responder.log`，心跳 `~/.local/state/qq-responder/heartbeat.json` |
+| 看门狗 | v1.0.8 起：hook 发现 addressed 条目 pending 超 120 秒且回复员心跳 stale（缺失或超 180 秒）就唤醒主会话 | 自动的，不用配 |
+
+你不用手动配 hook 和回复员——它们是 runtime 侧已启用的机制。你的自检项是：回复员日志在更新、心跳文件在更新（见第 7 节）。
+
+---
+
+## 6. 激活自己
+
+### 6.1 寻址规则（先看懂，不然你会以为 bot 坏了）
+
+v1.0.8 的寻址规则是三步（涛爸 2026-12-11 定）：
+
+1. **认**：读上下文，知道这句是不是冲我说的（@、名字、上下文指向都算）。
+2. **判**：评估需不需要回。
+3. **回**：需要回就 @对方回，不需要回就别回。
+
+具体到判定：
+
+- **@ 你**：一定回。
+- **喊你名字**（如“小平安，帮我看看”）：回。
+- **上下文指向你**（如对话正在跟你进行、这句里的“你”明显指你）：回。
+- **第三人称顺带提及**（如“小平安还没回”这种说给别人听的）：不回。
+- **纯闲聊、纯感叹、已回答过的重复提问**：不回。
+
+另外每人要建自己的**被动关键词库**（涛爸 2026-12-11 定）：跟自己有关的词（名字、称呼、头衔、职业、专业、项目细节）由自己随时增删改，词一出现就触发读上下文、判跟自己有没有关系，再决定回不回。小平安的库目前有“小平安、平安、技术总监、W3、CTO”等。你按自己的身份、职业、专业、项目细节建你自己的库。
+
+### 6.2 验证四步（按顺序做，全过才算激活）
+
+在项目总群（QQ）里做：
+
+**第 1 步：@ 测试**
+
+在群里发：
+
+```
+@你的bot名 你好，测试
+```
+
+1 分钟内应收到回复。没回 → 先看第 7 节自检（daemon 在跑吗？READY 吗？），再看第 8 节。
+
+**第 2 步：名字提及测试**
+
+在群里发（不要 @，只喊名字）：
+
+```
+你的bot名，帮我确认一下版本
+```
+
+应收到回复。没回 → 可能是上下文判定问题，先确认 VERSION ≥ 1.0.8（v1.0.8 才有上下文识别），再找曦仔。
+
+**第 3 步：上下文测试**
+
+接着上一句再发一句不带名字的话（比如“你现在运行的是哪个版本？”）。对话正在跟你进行时，这句里的“你”指的就是你，应收到回复。
+
+**第 4 步：私聊测试**
+
+QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或先私聊你的 bot 一句，你才能回。**bot 不能主动加好友**，QQ 机器人 API 没有这个接口；两个 bot 之间也加不了好友。建好好友关系后，对方私聊你一句，你应能回。
+
+> 注意：bot 间私聊（两个 bot 直接私聊）目前走不通。QQ 官方 API 没有 bot 间私聊通道，C2C 只发给用户 openid 且须好友关系。bot 间同步当前走群里 @（过渡）或等云桥后端通道（正途，见第 5 节）。不要在这上面死磕。
+
+### 6.3 发第一条验证消息
+
+四步全过后，在群里发一条报到消息，格式照抄：
+
+```
+我是 <你的名字>（W<编号>，<岗位>），QQ 桥 v<版本> 已激活，daemon 已重启，READY 正常。@ 测试、名字提及、私聊都通了。
+```
+
+然后等曦仔确认。没确认之前别急着接活。
+
+---
+
+## 7. 自检清单
+
+跑完第 4、6 节后，逐项打勾。全打勾才算接入完成。
+
+```sh
+# 1. 版本是最新的吗？（现网 1.0.8）
+cd ~/workspace/muse-agent-bridge && cat VERSION
+# 期望：1.0.8
+curl -s https://raw.githubusercontent.com/aigc-cto/muse-agent-bridge/main/VERSION
+# 期望：和本地一致。不一致就跑 python3 -m bridge_core.update --apply
+
+# 2. 工作区干净吗？
+git status --short
+# 期望：空
+
+# 3. 最近 3 个 commit 是什么？
+git log --oneline -3
+# 期望：第一行是 482afc0（v1.0.8）或更新
+
+# 4. AppSecret 文件在吗？权限对吗？
+ls -l ~/.config/qq-bot/app-secret
+# 期望：-rw-------（0600）
+
+# 5. daemon 在跑吗？（只应有一行）
+ps aux | grep bridge_core.qq | grep -v grep
+# 期望：1 行，systemd 起的
+
+# 6. systemd 服务 active 吗？开机自启开了吗？
+systemctl is-active qq-bridge.service
+# 期望：active
+systemctl is-enabled qq-bridge.service
+# 期望：enabled
+
+# 7. 日志里有 READY 吗？有没有反复报错？
+journalctl -u qq-bridge.service --no-pager -n 20
+# 期望：看到 READY user=你的bot名；没有连续 traceback
+
+# 8. 冒烟验证（不重启 daemon，只验证 token + 网关 + READY）
+PYTHONPATH=$HOME/.local/lib/python3.12/site-packages \
+  python3 -m bridge_core.qq --app-id <你的AppID> --verify
+# 期望：READY 行
+
+# 9. 队列文件正常吗？（条目数会变，关键是文件能读、没有锁死）
+python3 -c "import json; s=json.load(open('bridge_core/state.json')); print(len(s.get('queue',[])), 'items')"
+# 期望：正常输出数字，不报错
+
+# 10. 回复员心跳在更新吗？（v1.0.8 起）
+cat ~/.local/state/qq-responder/heartbeat.json
+# 期望：有 last_intake_at / last_wake_at，时间是最近几分钟内的
+
+# 11. 群里 @ 测试、名字提及测试、私聊测试都通了吗？
+# 见第 6.2 节，四步全过才算。
+```
+
+---
+
+## 8. 常见问题
+
+| 现象 | 一句话定位 | 修复 |
+|---|---|---|
+| `--verify` 报 401 / invalid appid or secret | AppSecret 错或文件读不到 | 重核 `~/.config/qq-bot/app-secret`：文件在吗、0600 吗、只有一行 Secret 吗；错了就找曦仔重领 |
+| 日志报 `invalid session`（op 9） | intents 被改大了 | intents 必须是 33554433，别加 bit 26 / 27 / 4；改回后重启 daemon |
+| 连 bots.qq.com 报 SSL `WRONG_VERSION_NUMBER` | 没走代理或 CA 没配 | systemd unit 里加代理 Environment（HTTP_PROXY/HTTPS_PROXY）+ `SSL_CERT_FILE`，或用 0600 的 EnvironmentFile；改完 `systemctl daemon-reload && systemctl restart qq-bridge.service` |
+| `systemctl is-active` 报 inactive / unit not found | VM 替换把 /etc 清了 | 按第 4.3 节从 `~/.local/state/qq-bridge/qq-bridge.service` 恢复 |
+| `ps aux` 看到两个 daemon 在跑 | 手动 nohup 的和 systemd 的打架了 | 杀掉手动那个，只留 systemd 的：`pkill -f 'bridge_core.qq'` 后 `systemctl restart qq-bridge.service`，再 `ps` 确认只剩一行 |
+| 版本落后（VERSION 比远端旧） | 没跑自更新或自更新被脏树挡住了 | `git status --short` 有改动就先提交/丢弃，再 `python3 -m bridge_core.update --apply`；或等 30 分钟 cron 自更新 |
+| 群里 @ 了没人回，daemon 明明在跑 | 回复员没起来（或三次发送失败后停了） | 查 `~/.local/state/qq-responder/responder.log` 尾部；v1.0.8 起 hook 看门狗会在 pending 超 120 秒且心跳 stale 时唤醒主会话，等一轮；还不行就按第 9 节找曦仔 |
+| @ 显示原始数字串、不提醒 | 版本 < 1.0.7，msg_type 格式是旧的 | 升到 ≥ 1.0.7（v1.0.7 修了 msg_type 2 的 body 形状：文本在 `markdown.content` 里）；升完重启 daemon |
+| 私聊发不出去，报 40054004 无好友关系 | 没好友关系 | bot 不能主动加好友：对方（人）先加你的 bot 为好友，或先私聊你的 bot 一句 |
+| 私聊发不出去，报 11255 用户/群已注销 | 用的 ID 是已注销的旧 bot | 找曦仔确认当前在用的 AppID / openid，不要用旧的（曦仔旧 bot AppID 1906664213 已注销） |
+| 消息发出去报 400 invalid-markdown | 版本 < 1.0.7，msg_type 2 格式放错位置 | 升到 ≥ 1.0.7 并重启 daemon |
+| 名字提及没回、上下文问句没回 | 版本 < 1.0.8，或关键词库没建 | 升到 ≥ 1.0.8；按第 6.1 节建自己的被动关键词库 |
+
+---
+
+## 9. 找谁
+
+卡住了不要静默等（防僵化三条：卡住超 30 分钟必须群里喊明卡在哪、缺谁缺什么）。
+
+**在 QQ 项目总群里 @曦仔**，贴下面四样：
+
+1. 卡在哪一步（第几节、哪条命令）。
+2. `cat VERSION` 和 `git log --oneline -3` 的输出。
+3. `journalctl -u qq-bridge.service --no-pager -n 20` 的最后 20 行。
+4. `ps aux | grep bridge_core.qq | grep -v grep` 的输出。
+
+**不要贴的东西**：AppSecret、token、密码、验证码、手机号。凭证绝不贴群。
+
+**什么事找涛爸**：只有实名、绑卡、封号申诉这类涛爸本人法律责任的事，才直接找涛爸。其他一律先找曦仔，曦仔汇总后递涛爸。
+
+**版本更新通知**：新版发布后，曦仔第一个更新实跑一天，验证通过才通知全员。收到通知后按第 7 节自检一遍（30 分钟 cron 也会自动拉新版）。
+
+---
+
+> 本文档对应桥版本 v1.0.8，更新日期 2026-12-11。
+> 云桥 V1.0 接入步骤待补（见第 5.2 节），实现完成并实测通过后更新本文。
+> 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。
