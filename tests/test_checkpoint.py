@@ -163,9 +163,11 @@ class TestIncrement(unittest.TestCase):
         cp = checkpoint_mod.summarize_queue(queue, upto_external_id="done-1")
         summary, inc = checkpoint_mod.incremental_context(state, cp, GROUP_OPENID)
         self.assertEqual(summary, cp)
+        # v1.0.8 proposal 6: increment views carry short display ids
+        # (last 8 chars); "claimed-0" (9 chars) shortens to "laimed-0".
         self.assertEqual(
             [it["external_id"] for it in inc],
-            ["done-2", "done-3", "claimed-0"])
+            ["done-2", "done-3", "laimed-0"])
 
     def test_incremental_context_falls_back_when_unusable(self):
         queue = _queue(3)

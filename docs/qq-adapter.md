@@ -175,23 +175,43 @@ open — propose 7 days + a cleanup sweep, to confirm with 曦仔.
   a `mentioned` flag** (v1.0.6, 涛爸 2026-12-11 03:12 新口径，
   03:57 「马上」令 — supersedes the v1.0.2 pure @-only rule, under
   which a non-@ message was dropped at ingest and the bot held no
-  prior context when it was @'d). EVERY group message is enqueued,
-  with `mentioned` = `{"at", "name", "addressed"}` on the item:
-  `at` = the bot was @-mentioned; `name` = the bot's name
-  (「小平安」) appears with context pointing at it — a question, a
-  task, a direct address （「小平安，这个怎么做？」「小平安帮我修
-  一下桥」); `addressed` = at or name. Only an addressed message
-  may ever be claimed, woken, or replied to. A message that is
-  neither — plain chatter, or a third-person incidental name
-  mention （「小平安还没回」「问小平安」) — is closed at ingest
-  as context-only (status `done`, reason `context-only`, no reply):
-  it stays in the queue as context (checkpoint summary + increment
-  cover it) and can never be claimed. The wake payload carries
-  `mentioned` per item. Private (C2C) messages are unaffected: a DM
-  is addressed to the bot by definition, no @ possible or needed,
-  and is always replied to. (Supersedes v1.0.2 @-only; the
-  2026-12-10 "no @ needed" rule and the "@ someone else → drop"
-  narrowing are both subsumed.)
+  prior context when it was @'d; v1.0.8 adds the `context` verdict).
+  EVERY group message is enqueued, with `mentioned` =
+  `{"at", "name", "context", "addressed"}` on the item: `at` = the
+  bot was @-mentioned; `name` = the bot's name (「小平安」) appears
+  with context pointing at it — a question, a task, a direct address
+  （「小平安，这个怎么做？」「小平安帮我修一下桥」); `context` =
+  no @ and no name, but the recent thread shows the message is
+  directed at the bot (v1.0.8: a second-person 「你」 with a question
+  / task / reply reference, AND a recent item in the same chat that
+  was addressed to the bot or that the bot replied to — e.g.
+  「你到底行不行啊？」「怎么还没回复我」 in a test thread);
+  `addressed` = at or name or context. Only an addressed message
+  may ever be claimed, woken, or replied to. A message that is none
+  of those — plain chatter, or a third-person incidental name mention
+  （「小平安还没回」「问小平安」) — is closed at ingest as
+  context-only (status `done`, reason `context-only`, no reply): it
+  stays in the queue as context (checkpoint summary + increment cover
+  it) and can never be claimed. The wake payload carries `mentioned`
+  per item. Private (C2C) messages are unaffected: a DM is addressed
+  to the bot by definition, no @ possible or needed, and is always
+  replied to. (Supersedes v1.0.2 @-only; the 2026-12-10 "no @ needed"
+  rule and the "@ someone else → drop" narrowing are both subsumed.)
+
+  **Three-step rule (v1.0.8, 涛爸 2026-12-11 04:36 定）:** recognising
+  a message as directed at the bot does NOT mean it must be answered.
+  Step 1 recognises (at / name / context above); step 2 evaluates
+  whether it needs a reply — a question / task / direct dialogue
+  does, a pure exclamation / already-answered question / idle chat
+  does not; step 3 replies (with an @ to whoever asked) only when
+  step 2 says yes. The evaluation only gates context-addressed items;
+  an explicit @ or name call always gets a reply (the v1.0.6 contract).
+  A context item that needs no reply is closed at claim/wake time
+  (status `done`, reason `context-no-reply`) and never reaches a wake
+  payload. Background: v1.0.6 stored the context but never used it for
+  the addressing decision — 涛爸: 「那去识别上下文干什么？不是脱裤子
+  放屁吗？」 — so v1.0.8 uses the recent thread (last 5 items in the
+  chat) for the verdict instead of reading only the single message.
 - Images in a message (group or C2C) arrive as `attachments` and
   are downloaded to `~/.local/state/qq-bridge/images/` and recorded
   on the item (see "Inbound images (v1.0.5)" above); an image-only
@@ -212,9 +232,12 @@ arrival), and a claim failure aborted the gateway loop, so claiming
 died while intake survived. Fix (v1.0.1):
 - `_safe_claim_and_payload` wraps the claim: a failure is logged and
   returns None instead of aborting the dispatch/gateway loop.
-- A background sweep thread (`QQ_BRIDGE_SWEEP_SECONDS`, default 30s)
-  claims pending items even with no new message arriving, so a
-  stalled claim self-heals instead of needing a restart.
+- A background sweep thread (`QQ_BRIDGE_SWEEP_SECONDS`, default 10s
+  since v1.0.8, was 30s) claims pending items even with no new
+  message arriving, so a stalled claim self-heals instead of needing
+  a restart. Since v1.0.8 the sweep is the primary claim path for
+  non-owner messages (on-dispatch claims only the owner's, so a
+  same-sender burst can settle and merge into one wake).
 - `_payload_item` reads fields defensively (`.get` with defaults),
   so one malformed queue item cannot poison the whole batch.
 
@@ -240,9 +263,76 @@ Advance rule: the checkpoint only moves forward over DONE items
 (high-water mark). A batch still claimed/pending/sending never
 advances it, so a failed batch is never skipped. Advancing happens
 in `--done` (after a successful close) and lazily in the hook /
-wait script (catch-up over already-done items). A missing, corrupt,
-or stale checkpoint (mark not in the queue) falls back to a full
-read; no message is ever lost because of the checkpoint.
+wait script (catch-up over already-done items); v1.0.8 also advances
+it in the daemon's claim path, because the daemon previously never
+advanced it at all and the increment grew whenever the responder was
+down. A missing, corrupt, or stale checkpoint (mark not in the queue)
+falls back to a full read; no message is ever lost because of the
+checkpoint.
+
+## v1.0.8: context three-step, responder watchdog, token budget
+
+2026-12-11 涛爸定（04:36 对话框）+ 曦仔 token 优化提案（04:09）。
+
+**Context three-step** — see "What it receives" above: step 1 recognises
+(at / name / context), step 2 evaluates (needs_reply), step 3 decides.
+The context verdict uses the last 5 items in the chat; the evaluation
+only gates context-addressed items and closes the no-reply ones as
+`context-no-reply` at claim/wake time (daemon `_claim_and_payload`,
+hook `qq-bridge-poll.py`, wait script `qq-wait-item.py` — all three
+wake paths apply the same filter).
+
+**Responder self-healing (watchdog, option B).** The resident responder
+reads a message with the bot's name, fails to reply, dies, and never
+comes back on its own — 涛爸: 「这有点搞笑」. Why not option A (a
+systemd service with Restart=always)? The responder is a Muse agent
+session driven by the runtime/hook, not a standalone process: systemd
+can restart a process, it cannot restart an agent session. Option B
+is the safe choice: the `qq-bridge-poll` hook already runs every 5s
+and is always on, so it watches. A heartbeat file
+`~/.local/state/qq-responder/heartbeat.json` records the last intake
+activity (daemon ingest/claim) and the last wake activity (hook/wait
+emitting a payload). When addressed items have sat pending longer
+than 120s while the wake heartbeat is stale (> 180s), the hook emits
+a watchdog payload (`{"platform": "qq", "watchdog":
+"responder-stalled", ...}` — pending short views, lane_blocked flag,
+last wake/intake times, trailing send-failure streak) that wakes the
+main agent to restart the responder. At most once per 300s per stall
+episode, so a long stall does not spam a wake every 5 seconds. After
+consecutive send failures the responder still stops (no infinite
+retry), but it leaves a log trail and the stall is discoverable — it
+never dies silently.
+
+**Token budget (曦仔提案 1/2/5/6).**
+- Increment cap (1): the wake payload's `context_increment` is capped
+  at `QQ_BRIDGE_INCREMENT_MAX` (default 20 items).
+- Roll-up (2): the excess over the cap rolls into a compact `rolled`
+  section on a copy of the summary (`{count, senders, recent: last 3
+  excess items}`); the rolling is done by the waker at payload-build
+  time (`bounded_incremental_context`), and the checkpoint file itself
+  is still advanced only by `maybe_advance` over done items. When the
+  checkpoint is unusable the increment is NOT capped (it is the whole
+  context then). Measured on the 2026-12-11 snapshot (chars → est.
+  tokens at ~2 chars/token, Chinese-heavy text): real snapshot
+  5019 chars (~2509 tok) → 3998 chars (~1999 tok), −20%; synthetic
+  61-item increment 19935 chars (~9967 tok) → 6913 chars (~3456 tok),
+  −65%. The real-snapshot saving is almost all short ids; the
+  synth-61 saving is the cap + roll-up + short ids.
+- Burst coalescing (5): the daemon no longer claims on dispatch for
+  non-owner senders (ingest only); the sweep claims. A non-owner lane
+  is claimable when its oldest pending item settled
+  (`QQ_BRIDGE_COALESCE_SECONDS`, default 10s) or when the burst is
+  already evident (2+ pending from the same sender — claim together
+  now). The owner's messages and explicit @-mentions always claim
+  immediately. Sweep default is now 10s (was 30s) so the settle window
+  is honoured promptly. Worst case a single message waits ~10s + one
+  sweep tick, far inside the 5-minute passive-reply window.
+- Short ids (6): context views (increment items, checkpoint `recent`)
+  carry the last 8 chars of the external id instead of the full
+  ~50-char id (they were ~25% of the increment payload). Main payload
+  items and the checkpoint high-water mark keep the FULL id — those
+  are action targets and must match exactly. Never look an item up
+  by a short id.
 
 ## Rate limits
 
@@ -259,6 +349,8 @@ for a later retry.
 - Rate limits: `<state path>.qq-rate.json` (+ `.lock`).
 - Inbound images: `~/.local/state/qq-bridge/images/YYYY-MM-DD/`
   (0600 files, 0700 dirs; overridable with `QQ_BRIDGE_IMAGE_DIR`).
+- Responder heartbeat: `~/.local/state/qq-responder/heartbeat.json`
+  (v1.0.8 watchdog; overridable with `QQ_BRIDGE_HEARTBEAT_PATH`).
 - Nothing credential-bearing is written to either file.
 
 ## Tests

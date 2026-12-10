@@ -15,10 +15,14 @@ Runtime shape (per-member local, one bot per process, no central server):
     the bridge's shared state/queue, claims a batch when one is ready and
     prints the wake payload JSON (one line) to stdout for the launcher to
     pick up. Reconnects automatically (Resume first, then fresh Identify).
-    Group intake is full-enqueue with a ``mentioned`` flag (v1.0.6):
-    every group message is queued as context; only @-mentions and
-    name-addressed messages (name + a question/task/direct address)
-    are ever claimed, woken, or replied to.
+    Group intake is full-enqueue with a ``mentioned`` flag (v1.0.6 @/name,
+    v1.0.8 + context): every group message is queued as context; @-mentions,
+    name-addressed messages and context-directed messages (no @, no name,
+    but the recent thread shows the message is aimed at the bot) are
+    claimed, and only those that need a reply are woken (three-step rule:
+    recognise → evaluate → decide). Non-owner messages settle briefly
+    so a same-sender burst merges into one wake (v1.0.8 coalescing);
+    the owner's messages claim immediately on arrival.
   ``python3 -m bridge_core.qq --verify``
     Connects, waits for READY, prints the handshake result and exits.
     Does not send any message.
@@ -933,6 +937,7 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
             mentioned = {
                 "at": True,
                 "name": name_addresses_bot(content),
+                "context": False,
                 "addressed": True,
             }
         item["mentioned"] = mentioned
@@ -1040,19 +1045,279 @@ def name_addresses_bot(content: str, names=None) -> bool:
     return False
 
 
-def _group_message_addressed(data: dict, bot_id: str | None) -> dict:
+# --------------------------------------------------------------------------
+# Context addressing (v1.0.8, 涛爸 2026-12-11 04:36 定：上下文识别三步）
+#
+# v1.0.6 only read the single message: @ or the literal name
+# 「小平安」 with a question/task cue. The context the bridge
+# collects (full enqueue, checkpoint summary + increment) was
+# stored but never used for the addressing decision — 涛爸:
+# 「那去识别上下文干什么？不是脱裤子放屁吗？」
+#
+# Step 1 of the three-step rule (recognise → evaluate → decide):
+# a message with no @ and no name is still addressed to the bot
+# when the recent conversation shows it is directed at it.
+# The verdict is deliberately conservative and needs BOTH halves:
+#
+#   (a) a directed content signal — the text speaks TO someone:
+#       a second-person 「你」 with a question / task / reply
+#       reference （「你到底行不行啊？」「你怎么还没回复我」),
+#       or a reply reference without 你 （「怎么还没回复我」);
+#   (b) a context signal — the bot is the addressee of this thread:
+#       one of the last few items in the same chat was addressed
+#       to the bot, or the bot recently replied in this chat
+#       (an item with replied_at set).
+#
+# NOT context-addressed (guards, all documented with tests):
+#   - third-person talk ABOUT the bot: the bot's name appears but
+#     name_addresses_bot() is False （「小平安还没回」) — the
+#     speaker is talking about the bot to someone else, and any
+#     「你」 in the sentence belongs to that someone else;
+#   - the text names another team member （「小月亮你帮我看看」)
+#     — the 「你」 is theirs, not the bot's;
+#   - no directed signal at all: a bare statement or exclamation
+#     （「这个不错」「哈哈」) with no 你 / question / task;
+#   - no context: nothing in the recent thread involves the bot —
+#     a stray 「你」 in a conversation the bot is not part of.
+# A missed real address degrades to the old @/name behaviour; a
+# false wake would break the 「no butting in」 rule. Borderline
+# phrasing is resolved by @'ing the bot.
+# --------------------------------------------------------------------------
+
+# Other team members' names: when the text names one of them, a
+# 「你」 in the same sentence is theirs, not the bot's.
+_OTHER_MEMBER_NAMES = (
+    "小月亮", "曦仔", "小聪明", "小倔牛", "小星星", "小恶魔",
+    "小灵光", "小铁柱", "小旋风", "小喇叭",
+)
+
+# Words showing the speaker is chasing the bot's (missing) reply.
+_REPLY_REFERENCE_WORDS = (
+    "回复", "回我", "回一下", "还没回", "没回我", "理我", "回答",
+    "回话", "怎么还不", "等你",
+)
+
+# Extra question words for the context check (beyond the name
+# check's list): 「行不行」「为什么」「多久」「什么时候」.
+_CONTEXT_QUESTION_WORDS = (
+    "吗", "呢", "么", "怎么", "如何", "能不能", "可不可以",
+    "是不是", "会不会", "要不要", "为什么", "多久", "什么时候",
+    "行不行", "行吗", "可以吗", "？", "?",
+)
+
+_CONTEXT_RECENT_N = 5
+
+
+def _mentioned_addressed(item: dict) -> bool:
+    """True when a queued item's `mentioned` verdict says addressed.
+
+    Missing/non-dict `mentioned` (pre-v1.0.6 items) counts as
+    addressed: it was claimed under the old rules, which means it
+    was addressed by construction.
+    """
+    mentioned = item.get("mentioned") if isinstance(item, dict) else None
+    if not isinstance(mentioned, dict):
+        return True
+    return bool(mentioned.get("addressed"))
+
+
+def context_addresses_bot(content: str, recent: list) -> bool:
+    """True when a message with no @ and no name is nevertheless
+    directed at the bot, by its recent conversation context.
+
+    ``recent`` is the recent queue items in the same chat
+    (chronological, most recent last; see :func:`_recent_context`).
+    Needs BOTH a directed content signal and a context signal
+    (see the module note above). A bare third-person name mention
+    or a message naming another member returns False.
+    """
+    text = re.sub(r"<@[^>]+>", "", content or "").strip()
+    if not text:
+        return False
+    # Third-person talk ABOUT the bot: the name is present but the
+    # name check says it is not addressing the bot. Any 「你」 in
+    # such a sentence belongs to whoever is being spoken to.
+    for name in bot_names():
+        if name and name in text and not name_addresses_bot(text):
+            return False
+    # The 「你」 belongs to someone else when another member is named.
+    if any(other in text for other in _OTHER_MEMBER_NAMES):
+        return False
+    # (a) Directed content signal: second-person 「你」 with a
+    # question / task / reply reference, or a reply reference alone.
+    has_you = "你" in text or "你们" in text
+    has_question = any(word in text for word in _CONTEXT_QUESTION_WORDS)
+    has_task = any(text.startswith(verb) or f"你{verb}" in text
+                   for verb in _NAME_TASK_VERBS)
+    has_reply_ref = any(word in text for word in _REPLY_REFERENCE_WORDS)
+    directed = (has_you and (has_question or has_task or has_reply_ref)) \
+        or has_reply_ref
+    if not directed:
+        return False
+    # (b) Context signal: the bot is the addressee of this thread —
+    # a recent item was addressed to it, or it recently replied here.
+    recent = [it for it in (recent or []) if isinstance(it, dict)]
+    recent = recent[-_CONTEXT_RECENT_N:]
+    for item in recent:
+        if _mentioned_addressed(item):
+            return True
+        if item.get("replied_at"):
+            return True
+    return False
+
+
+def _group_message_addressed(data: dict, bot_id: str | None,
+                             recent: list | None = None) -> dict:
     """Addressing verdict for a GROUP_MESSAGE_CREATE dispatch.
 
-    Returns ``{"at": bool, "name": bool, "addressed": bool}``:
-    ``at`` = the bot was @-mentioned; ``name`` = the bot's name
-    appears with context pointing at it (see
-    :func:`name_addresses_bot`); ``addressed`` = at or name.
-    Only an addressed message may be claimed, woken, or replied to;
-    anything else is context only.
+    Returns ``{"at": bool, "name": bool, "context": bool,
+    "addressed": bool}``: ``at`` = the bot was @-mentioned;
+    ``name`` = the bot's name appears with context pointing at it
+    (see :func:`name_addresses_bot`); ``context`` = no @ and no
+    name, but the recent conversation shows the message is directed
+    at the bot (see :func:`context_addresses_bot`); ``addressed`` =
+    at or name or context. Only an addressed message may be
+    claimed, woken, or replied to; anything else is context only.
+    ``recent`` is the recent queue items in the same chat (used
+    only for the context verdict); None means "no context known"
+    and the context verdict is False.
     """
     at = _mentions_bot(data, bot_id)
     name = name_addresses_bot(data.get("content") or "")
-    return {"at": at, "name": name, "addressed": bool(at or name)}
+    context = False
+    if not at and not name:
+        context = context_addresses_bot(
+            data.get("content") or "", recent or [])
+    return {"at": at, "name": name, "context": context,
+            "addressed": bool(at or name or context)}
+
+
+def _recent_context(state: dict, chat_id, limit: int = 5) -> list:
+    """The most recent ``limit`` queue items in a chat, chronological.
+
+    Used for the context-addressing verdict: the conversation the
+    new message lands in. The current message is not in the queue
+    yet when this is called from ingest, so no exclusion is needed.
+    """
+    items = [
+        it for it in (state.get("queue") or [])
+        if isinstance(it, dict) and str(it.get("chat_id") or "") == str(chat_id)
+    ]
+    return items[-limit:]
+
+
+# --------------------------------------------------------------------------
+# Reply evaluation (v1.0.8, three-step rule step 2: recognise → evaluate
+# → decide). Recognising a message as directed at the bot does NOT mean
+# it must be answered: a question / task / direct dialogue needs a
+# reply, a pure exclamation / already-answered question / idle chat
+# does not. The evaluation only gates CONTEXT-addressed items
+# (at=False, name=False, context=True). An explicit @ or name call
+# always gets a reply — that is the v1.0.6 contract, unchanged.
+# --------------------------------------------------------------------------
+
+def _normalised_text(text: str) -> str:
+    """Text with whitespace and punctuation stripped, for the
+    already-answered comparison."""
+    return re.sub(r"[\s，,。？?！!、；;：:·…~～]+", "", text or "")
+
+
+def needs_reply(content: str, mentioned, recent: list | None = None) -> bool:
+    """Step 2 of the three-step rule: does this addressed item need
+    a reply? ``mentioned`` is the item's addressing verdict;
+    ``recent`` is the recent queue items in the same chat.
+
+    True for every @/name call (v1.0.6 contract) and for legacy
+    items with no verdict. For a context-addressed item, False when
+    the content is a bare greeting / exclamation / acknowledgement,
+    when the same question was already answered in this chat
+    (a recent item with identical normalised text and a recorded
+    reply), or when it is a plain statement with no question, task
+    or reply reference. True otherwise.
+    """
+    if not isinstance(mentioned, dict):
+        return True
+    if mentioned.get("at") or mentioned.get("name"):
+        return True
+    if not mentioned.get("context"):
+        return True
+    text = (content or "").strip()
+    if not text:
+        return False
+    if text in GREETING_WORDS:
+        return False
+    if re.fullmatch(r"[哦嗯啊哈嘿呵哎~～!！。]+", text):
+        return False
+    if text in ("好的", "收到", "知道了", "谢谢", "辛苦了", "明白了"):
+        return False
+    # Already answered: the same question went out and got a reply.
+    norm = _normalised_text(text)
+    if norm:
+        for item in (recent or []):
+            if not isinstance(item, dict):
+                continue
+            if not item.get("replied_at"):
+                continue
+            if _normalised_text(item.get("text") or "") == norm:
+                return False
+    # A question, a task, a reply reference, or a direct 「你」:
+    # this is a call that wants an answer.
+    if any(word in text for word in _CONTEXT_QUESTION_WORDS):
+        return True
+    if any(word in text for word in _REPLY_REFERENCE_WORDS):
+        return True
+    if "你" in text and any(
+            verb in text for verb in _NAME_TASK_VERBS):
+        return True
+    return False
+
+
+def _recent_before(state: dict, item: dict, limit: int = 5) -> list:
+    """Recent queue items in the item's chat, before the item itself
+    (queue order). Used by the reply evaluation at claim/wake time.
+    """
+    chat_id = str(item.get("chat_id") or "")
+    seen = []
+    for other in state.get("queue") or []:
+        if not isinstance(other, dict):
+            continue
+        if str(other.get("chat_id") or "") != chat_id:
+            continue
+        if str(other.get("external_id") or "") == str(item.get("external_id") or ""):
+            break
+        seen.append(other)
+    return seen[-limit:]
+
+
+def filter_context_no_reply(state: dict, batch_items: list) -> list:
+    """Step 2 applied at claim/wake time: drop context-addressed
+    items that need no reply from a claimed batch.
+
+    Each dropped item is closed in place (status ``done``, reason
+    ``context-no-reply``) via its claim token, so it can never be
+    woken or replied to later. Must be called inside a store
+    transaction (the caller holds one). Returns the items to keep.
+    @/name items and legacy items are never dropped here.
+    """
+    kept = []
+    for item in batch_items:
+        mentioned = item.get("mentioned")
+        if (
+            isinstance(mentioned, dict)
+            and mentioned.get("context")
+            and not mentioned.get("at")
+            and not mentioned.get("name")
+            and not needs_reply(
+                item.get("text") or "", mentioned,
+                recent=_recent_before(state, item))
+        ):
+            queue_core.mark_done(
+                state, PLATFORM, item.get("external_id"),
+                item.get("claim_token"), reason="context-no-reply",
+            )
+            continue
+        kept.append(item)
+    return kept
 
 
 def ingest_group_message(state: dict, data: dict, bot_id: str | None,
@@ -1065,17 +1330,20 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     @-only rule, under which a non-@ message was dropped at ingest
     and the bot held no prior context when it was @'d). EVERY group
     message is now enqueued, with ``mentioned`` =
-    ``{"at": bool, "name": bool, "addressed": bool}`` recorded on
-    the item (see :func:`_group_message_addressed`): ``at`` = the
-    bot was @-mentioned; ``name`` = the bot's name appears with
-    context pointing at it (question / task / direct address).
-    Only an addressed message (at or name) may ever be claimed,
-    woken, or replied to. A message that is neither — plain chatter,
-    or a third-person incidental name mention — is closed right here
-    at ingest as context-only (status ``done``, reason
-    ``context-only``, no reply): it stays in the queue as context
-    (checkpoint summary + increment cover it), it never blocks the
-    checkpoint high-water mark, and it can never be claimed.
+    ``{"at": bool, "name": bool, "context": bool, "addressed": bool}``
+    recorded on the item (see :func:`_group_message_addressed`):
+    ``at`` = the bot was @-mentioned; ``name`` = the bot's name
+    appears with context pointing at it (question / task / direct
+    address); ``context`` = no @ and no name, but the recent thread
+    shows the message is directed at the bot (v1.0.8).
+    Only an addressed message (at or name or context) may ever be
+    claimed, woken, or replied to. A message that is none of those
+    — plain chatter, or a third-person incidental name mention — is
+    closed right here at ingest as context-only (status ``done``,
+    reason ``context-only``, no reply): it stays in the queue as
+    context (checkpoint summary + increment cover it), it never
+    blocks the checkpoint high-water mark, and it can never be
+    claimed.
     ``mentions`` carries the @-mentioned users; the bot's own entry
     has is_you=true (its id here is the group member_openid, NOT
     the READY user id). Falls back to scanning the content for the
@@ -1088,9 +1356,15 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
           f"content={data.get('content')!r} bot_id={bot_id} "
           f"attachments={len(data.get('attachments') or [])}", flush=True)
-    # Addressing verdict (v1.0.6): @ OR name-with-context-pointing-at
-    # the bot. Computed BEFORE the strip below, on the raw content.
-    mentioned = _group_message_addressed(data, bot_id)
+    # Addressing verdict (v1.0.6 @/name, v1.0.8 + context): @ OR
+    # name-with-context-pointing-at the bot OR context-directed
+    # (no @, no name, but the recent thread shows the message is
+    # aimed at the bot — see context_addresses_bot). Computed
+    # BEFORE the strip below, on the raw content; `recent` is the
+    # conversation this message lands in (the message itself is
+    # not in the queue yet).
+    mentioned = _group_message_addressed(
+        data, bot_id, recent=_recent_context(state, data.get("group_openid")))
     # Strip a leading <@member_openid> marker ONLY when it is not the
     # bot's own mention. The bot's own @ is addressing evidence: if the
     # bot is @-mentioned first and we strip its marker, the queued text
@@ -1168,6 +1442,7 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
         item["mentioned"] = {
             "at": False,
             "name": name_addresses_bot(data.get("content") or ""),
+            "context": False,
             "addressed": True,
         }
     return item
@@ -1194,12 +1469,13 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         "sender_name": item.get("sender_name", ""),
         "is_bot": item.get("is_bot", False),
         "text": item.get("text", ""),
-        # Addressing verdict (v1.0.6): {"at", "name", "addressed"}.
-        # Items queued before v1.0.6 carry no field; a claimed item
-        # was addressed by construction under every rule so far, so
+        # Addressing verdict (v1.0.6 @/name, v1.0.8 + context):
+        # {"at", "name", "context", "addressed"}. Items queued
+        # before v1.0.6 carry no field; a claimed item was
+        # addressed by construction under every rule so far, so
         # the default is addressed=True.
         "mentioned": item.get("mentioned") or {
-            "at": True, "name": False, "addressed": True,
+            "at": True, "name": False, "context": False, "addressed": True,
         },
         # Inbound images (v1.0.5): metadata + local path per image
         # (never the bytes). Empty for text-only items and for items
@@ -1256,6 +1532,10 @@ def build_payload(state: dict, batch: dict,
     }
     payload.update(items[0])
     # Checkpoint context: summary of processed history + increment.
+    # v1.0.8: the increment is bounded (bounded_incremental_context
+    # caps it at QQ_BRIDGE_INCREMENT_MAX=20 and rolls the excess
+    # into a compact "rolled" section on the summary) and the batch
+    # items themselves are excluded from it by id.
     summary = None
     increment: list = []
     try:
@@ -1263,17 +1543,13 @@ def build_payload(state: dict, batch: dict,
             checkpoint = checkpoint_mod.load_checkpoint()
         if isinstance(checkpoint, dict) and checkpoint_mod.checkpoint_usable(
                 state, checkpoint):
-            summary = checkpoint
             batch_ids = {
                 str(it.get("external_id") or "") for it in batch["items"]
             }
             chat_id = batch["items"][0].get("chat_id") if batch["items"] else None
-            _, inc = checkpoint_mod.incremental_context(
-                state, checkpoint, chat_id)
-            increment = [
-                it for it in inc
-                if str(it.get("external_id") or "") not in batch_ids
-            ]
+            summary, inc = checkpoint_mod.bounded_incremental_context(
+                state, checkpoint, chat_id, exclude=batch_ids)
+            increment = inc
     except Exception:
         summary = None
         increment = []
@@ -1533,6 +1809,313 @@ class QQGateway:
 
 
 # --------------------------------------------------------------------------
+# Responder self-healing (v1.0.8, 涛爸 2026-12-11 04:36 定）
+#
+# The resident responder reads a message with the bot's name in it,
+# fails to reply, dies, and never comes back on its own — the main
+# session has to pull it up by hand （涛爸：「这有点搞笑」). In the
+# v1.0.6 incident three consecutive HTTP 400s stopped the responder
+# and two pending items hung for 400+/200+ seconds.
+#
+# Why NOT option A (systemd service, Restart=always): the responder
+# is a Muse agent session driven by the runtime/hook, not a
+# standalone process — systemd can restart a process, it cannot
+# restart an agent session, and a wrapper that drives `muse` CLI
+# sessions from a unit would be fragile and outside this repo's
+# scope. Option B (hook watchdog) is the safe choice: the
+# qq-bridge-poll hook already runs every 5s and is always on, so it
+# is the right place to notice a stalled reply path.
+#
+# How B works: a heartbeat file records the last intake activity
+# (the daemon claiming/ingesting) and the last wake activity (the
+# hook or the wait script emitting a wake payload). The hook checks,
+# on every poll, whether addressed items have sat pending too long
+# while the wake heartbeat is stale; when both are true it emits a
+# watchdog payload (platform qq, watchdog=responder-stalled) that
+# wakes the main agent to restart the responder. The watchdog fires
+# at most once per 300s per stall episode (tracked in the hook
+# state) so a long stall does not spam a wake every 5 seconds.
+#
+# Failure discipline is unchanged: after consecutive send failures
+# the responder still stops (no infinite retry), but it leaves a
+# log trail (responder.log SEND-FAILED lines, counted by
+# recent_send_failure_streak) and the stall is discoverable by the
+# hook — it never dies silently.
+# --------------------------------------------------------------------------
+
+def default_heartbeat_path() -> str:
+    """Responder heartbeat file (0600, home persists across VM
+    replacements). Overridable with QQ_BRIDGE_HEARTBEAT_PATH."""
+    return os.environ.get("QQ_BRIDGE_HEARTBEAT_PATH") or os.path.expanduser(
+        "~/.local/state/qq-responder/heartbeat.json")
+
+
+def touch_heartbeat(kind: str, external_id: str | None = None,
+                    path: str | None = None) -> bool:
+    """Record activity in the heartbeat file. ``kind`` is "intake"
+    (the daemon ingested/claimed) or "wake" (the hook/wait script
+    emitted a wake payload). Best-effort, never raises: a heartbeat
+    failure must never break intake or waking.
+    """
+    path = path or default_heartbeat_path()
+    try:
+        now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        data: dict = {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+        if kind == "intake":
+            data["last_intake_at"] = now
+        elif kind == "wake":
+            data["last_wake_at"] = now
+            if external_id:
+                data["last_wake_external_id"] = str(external_id)
+        parent = os.path.dirname(path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix="heartbeat.tmp.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, ensure_ascii=False))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return True
+    except OSError:
+        return False
+
+
+def load_heartbeat(path: str | None = None) -> dict | None:
+    """Load the heartbeat file, or None when missing/corrupt.
+    Never raises."""
+    path = path or default_heartbeat_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _parse_heartbeat_time(value) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(
+            value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def default_responder_log_path() -> str:
+    """Responder log (written by the responder agent). Overridable
+    with QQ_BRIDGE_RESPONDER_LOG."""
+    return os.environ.get("QQ_BRIDGE_RESPONDER_LOG") or os.path.expanduser(
+        "~/.local/state/qq-responder/responder.log")
+
+
+def recent_send_failure_streak(log_path: str | None = None,
+                               limit: int = 20) -> int:
+    """Trailing SEND-FAILED lines in the responder log (v1.0.6 left
+    three in a row before the responder stopped). Counts the
+    consecutive failures at the tail of the last ``limit`` non-empty
+    lines. 0 when the log is missing/unreadable or the last line is
+    not a failure. Never raises."""
+    path = log_path or default_responder_log_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = [ln.strip() for ln in handle if ln.strip()]
+    except OSError:
+        return 0
+    streak = 0
+    for line in reversed(lines[-limit:]):
+        if "SEND-FAILED" in line:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+# Watchdog thresholds (seconds). A pending addressed item older than
+# PENDING_STALL_SECONDS with a wake heartbeat older than
+# WAKE_STALL_SECONDS (or no heartbeat at all) means the reply path
+# is stalled. Env-overridable.
+PENDING_STALL_SECONDS = 120
+WAKE_STALL_SECONDS = 180
+WATCHDOG_QUIET_SECONDS = 300
+
+
+def responder_stalled(state: dict, heartbeat: dict | None,
+                      now: float | None = None,
+                      pending_stall_seconds: int = PENDING_STALL_SECONDS,
+                      wake_stall_seconds: int = WAKE_STALL_SECONDS,
+                      log_path: str | None = None) -> dict | None:
+    """Watchdog decision (pure function, tested): None when the reply
+    path looks alive, else a stall report.
+
+    Fires when at least one addressed item has sat ``pending`` longer
+    than ``pending_stall_seconds`` AND the wake heartbeat is stale
+    (missing, unparseable, or older than ``wake_stall_seconds``).
+    The report lists the stale pending items (short views), whether
+    their lane is blocked by an in-flight batch (a stuck send, not
+    a dead responder), the last wake/intake times, and the trailing
+    send-failure streak from the responder log.
+    """
+    now = time.time() if now is None else now
+    pending = []
+    for item in state.get("queue") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("platform") != PLATFORM:
+            continue
+        if item.get("status") != "pending":
+            continue
+        if item.get("replied_at") is not None:
+            continue
+        if not _mentioned_addressed(item):
+            continue
+        received = item.get("received_at") or 0
+        if now - received <= pending_stall_seconds:
+            continue
+        pending.append({
+            "external_id": checkpoint_mod.short_id(
+                item.get("external_id") or ""),
+            "sender_name": item.get("sender_name") or "",
+            "text": (item.get("text") or "")[:80],
+            "age_seconds": int(now - received),
+        })
+    if not pending:
+        return None
+    last_wake = _parse_heartbeat_time(
+        (heartbeat or {}).get("last_wake_at"))
+    last_intake = _parse_heartbeat_time(
+        (heartbeat or {}).get("last_intake_at"))
+    wake_stale = last_wake is None or now - last_wake > wake_stall_seconds
+    if not wake_stale:
+        return None
+    busy_lanes = {
+        (it.get("platform"), it.get("chat_id"))
+        for it in state.get("queue") or []
+        if isinstance(it, dict) and it.get("status") in ("claimed", "sending")
+    }
+    lane_blocked = any(
+        (PLATFORM, _lane_of_pending(state, p)) in busy_lanes
+        for p in pending
+    )
+    return {
+        "kind": "responder-stalled",
+        "pending": pending,
+        "lane_blocked": lane_blocked,
+        "last_wake_at": (heartbeat or {}).get("last_wake_at"),
+        "last_intake_at": (heartbeat or {}).get("last_intake_at"),
+        "send_failure_streak": recent_send_failure_streak(log_path),
+        "pending_stall_seconds": pending_stall_seconds,
+        "wake_stall_seconds": wake_stall_seconds,
+    }
+
+
+def _lane_of_pending(state: dict, short_view: dict):
+    """Chat id of a pending item, looked up by its short id (the
+    watchdog report only carries short ids)."""
+    short = short_view.get("external_id") or ""
+    for item in state.get("queue") or []:
+        if not isinstance(item, dict):
+            continue
+        if checkpoint_mod.short_id(item.get("external_id") or "") == short:
+            return item.get("chat_id")
+    return None
+
+
+# --------------------------------------------------------------------------
+# Burst coalescing (v1.0.8, 曦仔提案 5): one sender firing several
+# messages in a few seconds should wake the responder ONCE, not once
+# per message — and the owner's messages wake immediately.
+#
+# How: the daemon no longer claims on dispatch for non-owner senders
+# (ingest only); the sweep claims. A non-owner lane is claimable when
+# its oldest pending item is old enough to have settled
+# (QQ_BRIDGE_COALESCE_SECONDS, default 10s) or when the burst is
+# already evident (2+ pending items from the same sender in the
+# lane — claim them together now). The owner's items always claim
+# immediately (涛爸's messages are never held for coalescing).
+# The settle delay is bounded (10s) and far inside the 5-minute
+# passive-reply window, so a burst costs one wake instead of several
+# at the price of at most ~10s on the first claim. An explicit @
+# also bypasses the settle (a deliberate call claims immediately);
+# the window applies to the softer name/context calls, where a burst
+# is the common shape. The sweep runs
+# every QQ_BRIDGE_SWEEP_SECONDS (default 10s) so the settle window
+# is honoured promptly.
+# --------------------------------------------------------------------------
+
+def coalesce_seconds() -> int:
+    """Settle window for burst coalescing (default 10s)."""
+    return _env_int("QQ_BRIDGE_COALESCE_SECONDS", 10)
+
+
+def _coalesce_ready(state: dict, now: float | None = None) -> bool:
+    """True when a claim should proceed now under the coalescing
+    rule. Decides on the first pending item in a free lane (the
+    same lane claim_batch would pick): owner → now; 2+ pending
+    from the same sender in that lane → now (burst evident); oldest
+    item older than the settle window → now; otherwise wait for
+    the burst to settle or the window to expire. False when there
+    is nothing pending or every lane is busy.
+    """
+    now = time.time() if now is None else now
+    queue = [it for it in (state.get("queue") or []) if isinstance(it, dict)]
+    pending = [
+        it for it in queue
+        if it.get("platform") == PLATFORM
+        and it.get("status") == "pending"
+        and it.get("replied_at") is None
+    ]
+    if not pending:
+        return False
+    pending.sort(key=lambda it: it.get("received_at") or 0)
+    busy_lanes = {
+        (it.get("platform"), it.get("chat_id"))
+        for it in queue if it.get("status") in ("claimed", "sending")
+    }
+    owner_id = state.get("owner_id")
+    for item in pending:
+        lane = (item.get("platform"), item.get("chat_id"))
+        if lane in busy_lanes:
+            continue
+        sender = item.get("sender_id")
+        if owner_id and sender == owner_id:
+            return True
+        # An explicit @ is a deliberate call: claim immediately, never
+        # held for coalescing. The settle window applies to the softer
+        # name/context calls, where a burst is the common shape.
+        mentioned = item.get("mentioned")
+        if isinstance(mentioned, dict) and mentioned.get("at"):
+            return True
+        lane_items = [
+            it for it in pending
+            if (it.get("platform"), it.get("chat_id")) == lane
+        ]
+        same_sender = [
+            it for it in lane_items if it.get("sender_id") == sender
+        ]
+        if len(same_sender) >= 2:
+            return True
+        age = now - (item.get("received_at") or now)
+        if age >= coalesce_seconds():
+            return True
+        return False
+    return False
+
+
+# --------------------------------------------------------------------------
 # Daemon (intake + claim + wake payload)
 # --------------------------------------------------------------------------
 
@@ -1541,6 +2124,19 @@ def _claim_and_payload(store: JsonStateStore) -> dict | None:
     stale_ttl = float(_env_int("QQ_BRIDGE_STALE_TTL", int(queue_core.DEFAULT_STALE_TTL)))
     with store.transaction() as state:
         _ensure_adapter_state(state)
+        # Context checkpoint (v1.0.4): advance over newly-done items
+        # here too (the daemon previously never advanced it — only
+        # --done and the hook/wait scripts did — so the increment
+        # grew whenever the responder was down). Best-effort.
+        try:
+            checkpoint_mod.maybe_advance(state)
+        except Exception:
+            pass
+        # Burst coalescing (v1.0.8 proposal 5): hold the claim while
+        # a same-sender burst may still be arriving; the sweep
+        # retries within seconds. Owner messages bypass the hold.
+        if not _coalesce_ready(state):
+            return None
         batch = queue_core.claim_batch(
             state, platform=PLATFORM, batch_size=batch_size,
             stale_ttl=stale_ttl,
@@ -1549,7 +2145,15 @@ def _claim_and_payload(store: JsonStateStore) -> dict | None:
         )
         if batch is None:
             return None
-        return build_payload(state, batch)
+        touch_heartbeat("intake")
+        # Reply evaluation (v1.0.8 step 2): context-addressed items
+        # that need no reply are closed here (context-no-reply) and
+        # never reach a wake payload.
+        kept = filter_context_no_reply(state, batch["items"])
+        if not kept:
+            return None
+        return build_payload(state, {"claim_token": batch["claim_token"],
+                                     "items": kept})
 
 
 def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
@@ -1635,6 +2239,7 @@ def run_daemon(app_id: str, secret: str) -> int:
             except Exception as exc:  # noqa: BLE001 - never kill intake
                 print(f"[qq] image collect failed: {exc!r}", flush=True)
                 images = None
+        is_owner_item = False
         with store.transaction() as state:
             _ensure_adapter_state(state)
             if event_type == EV_GROUP_AT:
@@ -1653,19 +2258,45 @@ def run_daemon(app_id: str, secret: str) -> int:
                     f"chat_id={item['chat_id']}",
                     flush=True,
                 )
+                # Burst coalescing (v1.0.8 proposal 5): only the
+                # owner's messages claim immediately on arrival.
+                # Everyone else's messages settle in the queue and
+                # are claimed by the sweep, so a same-sender burst
+                # merges into one wake instead of one wake per
+                # message. The owner never waits for coalescing.
+                is_owner_item = bool(
+                    state.get("owner_id")
+                    and item.get("sender_id") == state.get("owner_id")
+                )
+            # Intake heartbeat (v1.0.8 watchdog): the daemon is
+            # alive and receiving. Best-effort, inside the
+            # transaction so the timestamp and the queue move
+            # together; a heartbeat failure never breaks intake.
+            try:
+                touch_heartbeat("intake")
+            except Exception:
+                pass
         # Guarded: a claim failure must not abort the dispatch /
         # gateway loop (that is the 2026-12-10 stall: intake kept
         # working while claiming died). The sweep retries it.
-        payload = _safe_claim_and_payload(store)
-        if payload is not None:
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        # v1.0.8: claim on arrival only for the owner's messages;
+        # the sweep (default 10s) claims everything else, after
+        # the coalesce settle window.
+        if is_owner_item:
+            payload = _safe_claim_and_payload(store)
+            if payload is not None:
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
 
     def on_ready(user: dict) -> None:
         # The gateway already logs the READY line; record the bot's own
         # user id so GROUP_MESSAGE_CREATE @-mentions can be spotted.
         bot_id_holder["id"] = user.get("id")
 
-    sweep_interval = float(_env_int("QQ_BRIDGE_SWEEP_SECONDS", 30))
+    # Burst coalescing (v1.0.8 proposal 5): the sweep is now the
+    # primary claim path for non-owner messages (on-dispatch claims
+    # only the owner's), so it must tick faster than the settle
+    # window — default 10s (was 30s), still env-overridable.
+    sweep_interval = float(_env_int("QQ_BRIDGE_SWEEP_SECONDS", 10))
     sweep_stop = threading.Event()
     sweep_thread = threading.Thread(
         target=_claim_sweep, args=(store, sweep_stop, sweep_interval),

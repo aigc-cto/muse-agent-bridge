@@ -56,6 +56,38 @@ CHECKPOINT_VERSION = 1
 RECENT_N = 5
 TEXT_MAX = 200
 
+# Token budget (v1.0.8, 曦仔提案 1/2): the wake payload's increment
+# is capped at this many items; anything older rolls into a compact
+# "rolled" section on the summary instead of being sent in full.
+# Env-overridable: QQ_BRIDGE_INCREMENT_MAX. The increment had grown
+# to 61 items (~8.8k tokens in the synth-61 measurement); the cap
+# keeps the wake payload bounded no matter how far the checkpoint
+# lags behind the queue.
+INCREMENT_MAX = 20
+
+
+def increment_max() -> int:
+    """Max increment items per wake payload (default 20)."""
+    try:
+        value = int(os.environ.get("QQ_BRIDGE_INCREMENT_MAX", INCREMENT_MAX))
+    except (TypeError, ValueError):
+        return INCREMENT_MAX
+    return max(1, value)
+
+
+def short_id(external_id) -> str:
+    """Short display id for context views (v1.0.8, 曦仔提案 6).
+
+    External ids are long (QQ message ids, ~50+ chars) and were
+    ~25% of the increment payload. Context views only need the id
+    for correlation, so they carry the last 8 chars. The main
+    payload items and the checkpoint's high-water mark keep the FULL
+    id — those are action targets (send-fenced / replied / done)
+    and must match exactly. Never use a short id to look an item up.
+    """
+    raw = str(external_id or "")
+    return raw[-8:] if len(raw) > 8 else raw
+
 
 def default_checkpoint_path() -> str:
     """Independent file under ~/.local/state/qq-bridge/."""
@@ -143,7 +175,8 @@ def summarize_queue(queue, upto_external_id=None, recent_n: int = RECENT_N):
         by_chat[chat] = by_chat.get(chat, 0) + 1
     recent = [
         {
-            "external_id": str(item.get("external_id") or ""),
+            # Short display id (v1.0.8 proposal 6): correlation only.
+            "external_id": short_id(item.get("external_id") or ""),
             "sender_name": item.get("sender_name") or "",
             "text": _truncate(item.get("text")),
             "date": item.get("date") or "",
@@ -272,10 +305,72 @@ def incremental_context(state: dict, checkpoint: dict | None,
 
 def _item_view(item: dict) -> dict:
     return {
-        "external_id": str(item.get("external_id") or ""),
+        # Short display id (v1.0.8 proposal 6): the increment is
+        # context only; the full id lives on the main payload items.
+        "external_id": short_id(item.get("external_id") or ""),
         "sender_name": item.get("sender_name") or "",
         "text": _truncate(item.get("text")),
         "date": item.get("date") or "",
         "chat_type": item.get("chat_type") or "",
         "status": item.get("status") or "",
     }
+
+
+def bounded_incremental_context(state: dict, checkpoint: dict | None,
+                                chat_id: str | None = None,
+                                max_increment: int | None = None,
+                                exclude=None):
+    """Like :func:`incremental_context`, but the increment is capped
+    and the excess rolls into the summary (v1.0.8, 曦仔提案 1/2).
+
+    When the increment (items after the checkpoint) exceeds
+    ``max_increment`` (default :func:`increment_max`, 20), only the
+    most recent ``max_increment`` items are returned as the
+    increment; the older excess is folded into a compact ``rolled``
+    section on a COPY of the summary::
+
+        {"count": k, "senders": {name: n},
+         "recent": [last 3 excess items, short views]}
+
+    The rolled section keeps only counts + a few raw items — never
+    the full text of every excess item — so the wake payload stays
+    bounded however far the checkpoint lags. The rolling is done by
+    the waker at payload-build time (the caller that advances the
+    checkpoint); the checkpoint FILE itself is still advanced only
+    by :func:`maybe_advance` over done items, so a failed batch is
+    never skipped. When the checkpoint is unusable, behaves exactly
+    like :func:`incremental_context` (summary None, full increment)
+    — the cap cannot drop context the caller has no summary for.
+    ``exclude`` (iterable of full external ids) drops those items
+    from the increment — the increment views carry short ids, so
+    the comparison is done on short ids; the caller passes the
+    batch's own ids so a batch never carries itself as context.
+    """
+    summary, increment = incremental_context(state, checkpoint, chat_id)
+    if summary is None:
+        # No usable summary: the increment IS the context; capping
+        # it would drop history with nowhere to roll it into.
+        return None, increment
+    if exclude:
+        excluded = {short_id(e) for e in exclude}
+        increment = [
+            it for it in increment
+            if str(it.get("external_id") or "") not in excluded
+        ]
+    if max_increment is None:
+        max_increment = increment_max()
+    if len(increment) <= max_increment:
+        return summary, increment
+    excess = increment[:-max_increment]
+    kept = increment[-max_increment:]
+    senders: dict[str, int] = {}
+    for item in excess:
+        name = item.get("sender_name") or "?"
+        senders[name] = senders.get(name, 0) + 1
+    rolled_summary = dict(summary)
+    rolled_summary["rolled"] = {
+        "count": len(excess),
+        "senders": senders,
+        "recent": excess[-3:],
+    }
+    return rolled_summary, kept
