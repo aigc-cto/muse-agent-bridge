@@ -68,6 +68,7 @@ except ImportError:  # pragma: no cover - import path is environment-specific
     websocket = None  # type: ignore[assignment]
 
 from . import queue as queue_core
+from . import checkpoint as checkpoint_mod
 from .store import JsonStateStore
 
 PLATFORM = "qq"
@@ -641,9 +642,23 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
     return view
 
 
-def build_payload(state: dict, batch: dict) -> dict:
+def build_payload(state: dict, batch: dict,
+                    checkpoint: dict | str | None = "auto") -> dict:
     """Shape a claimed QQ batch into the wake payload (same shape as the
-    Telegram adapter's, platform qq). Raises on a foreign item."""
+    Telegram adapter's, platform qq). Raises on a foreign item.
+
+    Context checkpoint (v1.0.4): the payload carries
+    ``context_summary`` (the checkpoint summary of everything
+    processed before the checkpoint) plus ``context_increment`` (queue
+    items after the checkpoint in the batch's chat, excluding the
+    batch items themselves, which are the main increment in
+    ``items``). The agent reads summary + increment instead of
+    re-reading the full ``state.json``. ``checkpoint`` defaults to
+    "auto" (load the checkpoint file, best-effort); pass None to opt
+    out, or a checkpoint dict to use it directly. An unusable
+    checkpoint (mark not in the queue) yields ``context_summary``
+    None and an empty increment: the caller falls back to a full read.
+    """
     for item in batch["items"]:
         if item["platform"] != PLATFORM:
             raise ValueError(
@@ -659,6 +674,30 @@ def build_payload(state: dict, batch: dict) -> dict:
         "items": items,
     }
     payload.update(items[0])
+    # Checkpoint context: summary of processed history + increment.
+    summary = None
+    increment: list = []
+    try:
+        if checkpoint == "auto":
+            checkpoint = checkpoint_mod.load_checkpoint()
+        if isinstance(checkpoint, dict) and checkpoint_mod.checkpoint_usable(
+                state, checkpoint):
+            summary = checkpoint
+            batch_ids = {
+                str(it.get("external_id") or "") for it in batch["items"]
+            }
+            chat_id = batch["items"][0].get("chat_id") if batch["items"] else None
+            _, inc = checkpoint_mod.incremental_context(
+                state, checkpoint, chat_id)
+            increment = [
+                it for it in inc
+                if str(it.get("external_id") or "") not in batch_ids
+            ]
+    except Exception:
+        summary = None
+        increment = []
+    payload["context_summary"] = summary
+    payload["context_increment"] = increment
     return payload
 
 
@@ -1317,6 +1356,16 @@ def main(argv: list[str] | None = None) -> int:
                 state, PLATFORM, external_id, claim_token,
                 reason=reason, evidence=evidence,
             )
+            if ok:
+                # Context checkpoint (v1.0.4): a batch is processed
+                # once its items are done. Advance the checkpoint
+                # over newly-done items (high-water mark only); a
+                # failed batch never advances. Best-effort: a
+                # checkpoint failure must never break --done.
+                try:
+                    checkpoint_mod.maybe_advance(state)
+                except Exception:
+                    pass
         _print_json({"ok": ok})
         return 0 if ok else 1
 

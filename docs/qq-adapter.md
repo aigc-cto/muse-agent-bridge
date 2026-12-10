@@ -136,6 +136,32 @@ died while intake survived. Fix (v1.0.1):
 - `_payload_item` reads fields defensively (`.get` with defaults),
   so one malformed queue item cannot poison the whole batch.
 
+## Context checkpoint (v1.0.4)
+
+2026-12-10 涛爸派活：每次 @唤醒，回复员/hook 都从头把队列上下文
+再读一遍（全量 state.json），白白浪费输入 token 和时间。根因：
+QQ 的 wake payload 的 `context` 恒为 `[]`（group_buffer 只在 TG
+适配器里填，QQ 从不写），且没 @ 的群消息在 ingest 层直接丢弃，
+所以被 @ 时手里无前文。
+
+Fix: a checkpoint file `~/.local/state/qq-bridge/checkpoint.json`
+(`bridge_core/checkpoint.py`). Everything processed up to the
+checkpoint is compressed into a rule-based summary (counts,
+per-sender counts, last 5 raw items); only items after the
+checkpoint are read in full. The wake payload carries
+`context_summary` (the checkpoint) plus `context_increment`
+(post-checkpoint items in the batch's chat, excluding the batch
+itself); the responder's wait record carries the same two fields.
+The agent reads summary + increment instead of the full queue.
+
+Advance rule: the checkpoint only moves forward over DONE items
+(high-water mark). A batch still claimed/pending/sending never
+advances it, so a failed batch is never skipped. Advancing happens
+in `--done` (after a successful close) and lazily in the hook /
+wait script (catch-up over already-done items). A missing, corrupt,
+or stale checkpoint (mark not in the queue) falls back to a full
+read; no message is ever lost because of the checkpoint.
+
 ## Rate limits
 
 Per bot: passive group reply 5/min, proactive group 10/min, proactive
