@@ -1,0 +1,55 @@
+# QQ bridge gateway daemon -- systemd guardian template.
+#
+# Purpose: the daemon dies when the machine/VM restarts (manual nohup
+# does not survive a reboot). This unit auto-starts on boot and
+# restarts on failure (Restart=always), so the bridge revives itself.
+#
+# How to use (each member adapts to their own machine):
+#   1. Copy this file to /etc/systemd/system/qq-bridge.service
+#      (system service) or ~/.config/systemd/user/qq-bridge.service
+#      (user service, if your system supports it).
+#   2. Replace <APP_ID> with your own QQ bot AppID, <HOME> with your
+#      home directory, and <REPO> with your bridge repo path.
+#   3. If your machine needs an egress proxy, set HTTP_PROXY etc.
+#      (see the proxy block below; delete it if you connect directly).
+#      Alternative: put the proxy variables in a separate 0600 file
+#      (e.g. /etc/qq-bridge/proxy.env) and reference it with
+#      EnvironmentFile=... instead of inlining them in the unit --
+#      keeps the unit clean and the file permission-protected.
+#      If your Python deps live under ~/.local/lib (not system
+#      site-packages), also uncomment the PYTHONPATH line below.
+#   4. systemctl daemon-reload && systemctl enable qq-bridge.service
+#      && systemctl start qq-bridge.service
+#   5. Verify: systemctl is-active qq-bridge.service
+#      (expect "active") and journalctl -u qq-bridge.service
+#      (expect a READY line with your bot name).
+#
+# AppSecret is NEVER in this file: the daemon reads it only from
+# ~/.config/qq-bot/app-secret (0600) at runtime.
+[Unit]
+Description=QQ bridge gateway daemon (app <APP_ID>)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=<REPO>
+Environment=HOME=<HOME>
+# Uncomment if your Python deps live under ~/.local/lib:
+# Environment=PYTHONPATH=<HOME>/.local/lib/python3.12/site-packages
+Environment=QQ_BRIDGE_SWEEP_SECONDS=30
+# Egress proxy (only if your machine needs one; delete otherwise):
+# Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+# Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+# Environment=http_proxy=http://hatch-egress-proxy:3128
+# Environment=https_proxy=http://hatch-egress-proxy:3128
+# Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
+# Or keep proxy variables in a 0600 file instead of inlining them:
+# EnvironmentFile=/etc/qq-bridge/proxy.env
+ExecStart=/usr/bin/python3 -m bridge_core.qq --app-id <APP_ID>
+Restart=always
+RestartSec=5
+# No secret, token, or credential in this unit. Ever.
+
+[Install]
+WantedBy=multi-user.target
