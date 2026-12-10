@@ -542,6 +542,14 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     author = data.get("author") or {}
     if not mentioned and "小平安" in content0:
         mentioned = True
+    # A human message that @-mentions someone else (and not the bot)
+    # is a conversation with that person, not with the bot. Do not
+    # butt in (2026-12-10 涛爸: "为什么我和曦仔对话，你也要接话").
+    # General chatter with no @ at all still gets a reply. Only
+    # applies when bot_id is known (so the mention scan ran); with
+    # no bot_id we cannot tell the bot is not among the mentions.
+    if bot_id and not mentioned and (data.get("mentions") or []):
+        return None
     if author.get("bot") and not mentioned:
         return None
     # Strip the leading <@member_openid> marker so the queued text is

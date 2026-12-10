@@ -162,11 +162,13 @@ class TestIngest(unittest.TestCase):
 
     def test_group_message_without_mention_now_enqueues(self):
         # Watch-only rule lifted 2026-12-10: plain group chatter is
-        # enqueued too, @ or not (mentioned_bot=False).
+        # enqueued too, @ or not (mentioned_bot=False). "Plain" means
+        # no @ at all; a message @-mentioning someone else is a
+        # conversation with them and is dropped (see
+        # test_human_mention_of_someone_else_is_dropped).
         state = _fresh_state()
         data = _group_at_data(message_id="GM3", content="大家好")
-        data["mentions"] = [{"id": "SOMEONE_ELSE", "username": "x",
-                             "bot": False}]
+        data["mentions"] = []
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
         self.assertIsNotNone(item)
         self.assertEqual(item["external_id"], "GM3")
@@ -189,6 +191,20 @@ class TestIngest(unittest.TestCase):
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
         self.assertIsNotNone(item)
         self.assertEqual(item["external_id"], "GM5")
+
+    def test_human_mention_of_someone_else_is_dropped(self):
+        # A human message that @-mentions someone else (and not the
+        # bot) is a conversation with that person, not with the bot.
+        # Do not butt in (2026-12-10 涛爸: "为什么我和曦仔对话，
+        # 你也要接话").
+        state = _fresh_state()
+        data = _group_at_data(message_id="GM5b", content="好了")
+        data["mentions"] = [{"id": "XIZAI_MEMBER_OPENID",
+                             "is_you": False, "bot": True,
+                             "username": "曦仔"}]
+        item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
+        self.assertIsNone(item)
+        self.assertEqual(len(state["queue"]), 0)
 
     def test_bot_sender_without_at_is_dropped(self):
         # Bot-to-bot is always @: a message from another bot that does

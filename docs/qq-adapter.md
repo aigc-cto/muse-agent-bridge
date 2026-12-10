@@ -103,6 +103,12 @@ and sent to the owner's C2C as `msg_type 7`, message id returned ok.
 - C2C private messages (`C2C_MESSAGE_CREATE`): only the adopted owner's
   DMs are enqueued (`--adopt <owner user openid>`); other senders are
   dropped. Owner DMs are always protected requests.
+- Full group messages (`GROUP_MESSAGE_CREATE`): a human message with no
+  @ at all is enqueued (no @ needed per 2026-12-10). But a message that
+  @-mentions someone else (and not the bot) is a conversation with that
+  person and is dropped — the bot does not butt in (2026-12-10 涛爸:
+  "为什么我和曦仔对话，你也要接话"). Bot senders must @ the bot
+  every time; a bot message without @ is dropped.
 - Full group messages (`GROUP_MESSAGE_CREATE`) are not delivered by
   botpy 1.2.1's intents and are not handled here; the gateway only sends
   @-mentions and C2C under the minimum intents (bits 0 and 25, value
