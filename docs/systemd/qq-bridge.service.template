@@ -38,6 +38,12 @@ Environment=HOME=<HOME>
 # Uncomment if your Python deps live under ~/.local/lib:
 # Environment=PYTHONPATH=<HOME>/.local/lib/python3.12/site-packages
 Environment=QQ_BRIDGE_SWEEP_SECONDS=30
+# MANDATORY: your own bot's name(s), comma-separated. The name matcher
+# defaults to 小平安 only -- if your bot is called anything else and
+# you skip this line, a bare-name mention (no @) will NEVER match and
+# your bot will never wake on it (2026-12-11: 曦仔's bot missed exactly
+# this way). Example for a bot named 曦仔:
+Environment=QQ_BRIDGE_BOT_NAMES=<YOUR_BOT_NAME>
 # Egress proxy (only if your machine needs one; delete otherwise):
 # Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
 # Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128

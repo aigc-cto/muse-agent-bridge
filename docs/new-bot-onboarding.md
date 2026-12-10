@@ -224,6 +224,8 @@ cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq
 
 如果你的机器要走 egress 代理才能上网，把模板里代理那几行 Environment 取消注释（代理地址和 CA bundle 按你机器的实际情况填，不要照抄别人的）；不用代理就删掉那几行。
 
+**必须设自己的 bot 名（不设就永远认不出只喊名字）：**名字匹配默认只认「小平安」。你的 bot 叫别的名字，必须在 unit 里加一行 `Environment=QQ_BRIDGE_BOT_NAMES=<你的bot名>`（多个名字用英文逗号隔开），否则群里只喊名字不 @ 的话永远匹配不到、不会唤醒（2026-12-11 曦仔那台就是这么漏的：没设这行，`bot_names()` 永远返回默认名「小平安」）。改完 `systemctl daemon-reload && systemctl restart qq-bridge.service`。
+
 装上去：
 
 ```sh
