@@ -11,10 +11,14 @@ is raw. botpy is NOT imported and is NOT required to run this adapter.
 Runtime shape (per-member local, one bot per process, no central server):
   ``python3 -m bridge_core.qq``  (no args)
     Runs the gateway daemon: connects with the bot's AppID + AppSecret,
-    receives group @-mentions and C2C private messages, enqueues them into
+    receives group messages and C2C private messages, enqueues them into
     the bridge's shared state/queue, claims a batch when one is ready and
     prints the wake payload JSON (one line) to stdout for the launcher to
     pick up. Reconnects automatically (Resume first, then fresh Identify).
+    Group intake is full-enqueue with a ``mentioned`` flag (v1.0.6):
+    every group message is queued as context; only @-mentions and
+    name-addressed messages (name + a question/task/direct address)
+    are ever claimed, woken, or replied to.
   ``python3 -m bridge_core.qq --verify``
     Connects, waits for READY, prints the handshake result and exits.
     Does not send any message.
@@ -38,9 +42,10 @@ is the QQ message id, which is also the ``msg_id`` used for a passive reply.
 Intents: only the minimum the bot has enabled, bits 0 and 25
 (``guilds`` + ``public_messages``, value 33554433). Subscribing to intents
 the bot has not enabled (bits 26, 27, 4) makes the gateway reject Identify
-with op 9 (invalid session). botpy 1.2.1 has no full-group-message event
-(``GROUP_MESSAGE_CREATE``); this adapter receives group @-mentions and
-C2C, which is what the gateway delivers under these intents.
+with op 9 (invalid session). The gateway delivers group @-mentions,
+full group messages and C2C under these intents; this adapter handles
+all three (GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE,
+C2C_MESSAGE_CREATE).
 
 Rate limits (QQ, per bot): passive group reply 5/min, proactive group
 10/min, proactive C2C 1/day. Passive C2C replies are capped at 5/min as a
@@ -254,27 +259,98 @@ def api_post(path: str, access_token: str, body: dict) -> dict:
     )
 
 
+# --------------------------------------------------------------------------
+# Send layer: mention() + msg_type (v1.0.6)
+#
+# Replying to someone's question must @ them, or they never see the
+# reply (涛爸 2026-12-11 03:57: 「你@他，否则他看不到回复」). The
+# send functions build the @ marker themselves — callers pass the
+# openid, never hand-write <@...> in the text.
+#
+# @ rendering needs msg_type 2 (markdown). msg_type 0 (plain text)
+# renders an @ as the raw number string — a confirmed bug
+# (曦仔 2026-12-10 22:43, msg_type 2 tested); only msg_type 2 makes
+# the @ a real mention with a reminder. msg_type 2 is therefore the
+# default for text sends; QQ_BRIDGE_MSG_TYPE=0 switches back to
+# plain text. NOTE: 涛爸 has not yet personally confirmed 曦仔's
+# msg_type 2 render test — this default is set on 涛爸's 「马上」 fix
+# order for the @ problem, and is called final only once he confirms
+# the rendering. Image sends (msg_type 7) are untouched.
+# --------------------------------------------------------------------------
+
+def default_msg_type() -> int:
+    """msg_type for text sends: 2 (markdown) unless
+    QQ_BRIDGE_MSG_TYPE overrides it (0 = plain text)."""
+    return _env_int("QQ_BRIDGE_MSG_TYPE", 2)
+
+
+def mention(openid: str) -> str:
+    """@ marker for a group member, by group member_openid (NOT the
+    READY user id — the two differ; the gateway marks the bot's own
+    mention with is_you=true and its id is the member_openid).
+    Renders as a real @ mention under msg_type 2; under msg_type 0
+    it is plain text (see default_msg_type)."""
+    return f"<@!{openid}>"
+
+
+def _with_mentions(content: str, mentions) -> str:
+    """Prepend @ markers for the given openids to the content.
+    Empty/None mentions leave the content untouched."""
+    if not mentions:
+        return content
+    prefix = " ".join(mention(str(m)) for m in mentions if m)
+    if not prefix:
+        return content
+    return f"{prefix} {content}" if content else prefix
+
+
+def _already_mentions(text: str, openid: str) -> bool:
+    """True when the text already @-mentions this openid, so the
+    send layer must not add a second marker."""
+    if not text or not openid:
+        return False
+    oid = str(openid)
+    return f"<@!{oid}>" in text or f"<@{oid}>" in text
+
+
 def send_group_message(access_token: str, group_openid: str, content: str,
-                       msg_id: str | None = None, msg_seq: int = 1) -> dict:
+                       msg_id: str | None = None, msg_seq: int = 1,
+                       mentions=None, msg_type: int | None = None) -> dict:
     """POST /v2/groups/{group_openid}/messages.
 
     With ``msg_id`` this is a passive reply to that message (valid 5 min,
     rate 5/min). Without it, a proactive group message (rate 10/min).
-    Returns the created message object (has ``id``). The bot must be
-    online (gateway connected) for the send to be accepted.
+    ``mentions`` (list of group member_openids) is @-prepended to the
+    content via :func:`mention` — replying to someone's question @'s
+    them so they see it. ``msg_type`` defaults to
+    :func:`default_msg_type` (2, markdown; 0 = plain text via
+    QQ_BRIDGE_MSG_TYPE=0). Returns the created message object
+    (has ``id``). The bot must be online (gateway connected) for the
+    send to be accepted.
     """
-    body: dict = {"msg_type": 0, "content": content, "msg_seq": msg_seq}
+    body: dict = {
+        "msg_type": default_msg_type() if msg_type is None else msg_type,
+        "content": _with_mentions(content, mentions),
+        "msg_seq": msg_seq,
+    }
     if msg_id:
         body["msg_id"] = msg_id
     return api_post(f"/v2/groups/{group_openid}/messages", access_token, body)
 
 
 def send_c2c_message(access_token: str, user_openid: str, content: str,
-                     msg_id: str | None = None, msg_seq: int = 1) -> dict:
+                     msg_id: str | None = None, msg_seq: int = 1,
+                     mentions=None, msg_type: int | None = None) -> dict:
     """POST /v2/users/{openid}/messages. Same passive/proactive split as
     group; proactive C2C is 1/day, so the CLI path is always a passive
-    reply (msg_id set)."""
-    body: dict = {"msg_type": 0, "content": content, "msg_seq": msg_seq}
+    reply (msg_id set). ``mentions`` is accepted for symmetry but
+    ignored: there is nobody to @ in a private chat. ``msg_type``
+    defaults to :func:`default_msg_type` (2, markdown)."""
+    body: dict = {
+        "msg_type": default_msg_type() if msg_type is None else msg_type,
+        "content": content,
+        "msg_seq": msg_seq,
+    }
     if msg_id:
         body["msg_id"] = msg_id
     return api_post(f"/v2/users/{user_openid}/messages", access_token, body)
@@ -780,7 +856,8 @@ def _ensure_adapter_state(state: dict) -> dict:
 
 def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
                     mentioned_bot: bool = True,
-                    images: list | None = None) -> dict | None:
+                    images: list | None = None,
+                    mentioned: dict | None = None) -> dict | None:
     """Enqueue one GROUP_AT_MESSAGE_CREATE dispatch payload (``d``).
 
     ``data`` fields (botpy GroupMessage): id, content, timestamp,
@@ -789,7 +866,10 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
     ``images`` (v1.0.5) is the list returned by
     :func:`collect_inbound_images` for this dispatch; it is recorded
     on the item, and an image-only message gets a "[图片：...]"
-    display text instead of blank text.
+    display text instead of blank text. ``mentioned`` (v1.0.6) is the
+    addressing verdict ``{"at", "name", "addressed"}``; when omitted
+    it defaults to ``{"at": True, "name": <name check>, "addressed":
+    True}`` (a GROUP_AT event is an @-mention by definition).
     """
     _ensure_adapter_state(state)
     group_openid = data.get("group_openid")
@@ -816,6 +896,14 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
         item_class=item_class, now=now,
     )
     _attach_images(item, images)
+    if item is not None:
+        if mentioned is None:
+            mentioned = {
+                "at": True,
+                "name": name_addresses_bot(content),
+                "addressed": True,
+            }
+        item["mentioned"] = mentioned
     if item is not None and state.get("group_id") is None \
             and sender_id == state.get("owner_id"):
         state["group_id"] = group_openid
@@ -842,24 +930,125 @@ def _mentions_bot(data: dict, bot_id: str | None) -> bool:
     return f"<@!{bot_id}>" in content0 or f"<@{bot_id}>" in content0
 
 
+# --------------------------------------------------------------------------
+# Name addressing (v1.0.6, 涛爸 2026-12-11 03:12 新口径，03:57 「马上」令）
+#
+# A group message that names the bot (「小平安」) AND whose context
+# points at the bot — a question, a task, a direct address — is a call
+# and must be answered. A third-person incidental mention (talking
+# ABOUT the bot to someone else) is only context, never a call.
+# This replaces the v1.0.2 pure @-only rule, under which a bare name
+# mention could never wake the bot.
+#
+# Heuristic (documented, with examples in the tests):
+#   addressed when the name is followed, within a few characters, by
+#     - a vocative cue: ， ： 、 ？ ！ , : ? ! 你 请
+#       （「小平安，这个怎么做？」「小平安你帮我看看」), or
+#     - a question word: 吗 呢 么 怎么 如何 能不能 可不可以 是不是
+#       会不会 要不要 ？ ? （「小平安怎么做这个？」), or
+#     - a task verb: 帮 做 修 改 查 发 报 看 处理 升级 测试 确认
+#       回答 回复 解决 弄 写 先 把 （「小平安帮我修一下桥」).
+#   NOT addressed when the name carries none of those cues:
+#     「小平安还没回」 (status statement), 「问小平安」 (instruction
+#     to a human), 「小平安在忙」 (statement), 「刚才小平安说…」
+#     (reported speech), 「小平安和小月亮在对需求」 (talking about
+#     the bot to someone else).
+# The heuristic is deliberately conservative: a missed real address
+# degrades to the old @-only behaviour, while a false wake would
+# break the 「no butting in」 rule. Borderline phrasing should be
+# resolved by @'ing the bot.
+# --------------------------------------------------------------------------
+
+def bot_names() -> tuple[str, ...]:
+    """Bot names that count as a name-mention. Overridable with
+    QQ_BRIDGE_BOT_NAMES (comma-separated); default is the bot's
+    display name 小平安."""
+    raw = os.environ.get("QQ_BRIDGE_BOT_NAMES", "")
+    names = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return names or ("小平安",)
+
+
+_NAME_VOCATIVE_CHARS = "，：、？！,:?!你请"
+_NAME_QUESTION_WORDS = (
+    "吗", "呢", "么", "怎么", "如何", "能不能", "可不可以",
+    "是不是", "会不会", "要不要", "？", "?",
+)
+_NAME_TASK_VERBS = (
+    "帮", "做", "修", "改", "查", "发", "报", "看", "处理", "升级",
+    "测试", "确认", "回答", "回复", "解决", "弄", "写", "先", "把",
+)
+
+
+def name_addresses_bot(content: str, names=None) -> bool:
+    """True when the content names the bot AND the surrounding
+    context points at the bot (question / task / direct address).
+    A bare third-person mention returns False. @ markers are
+    stripped before the check (they are not visible text)."""
+    text = re.sub(r"<@[^>]+>", "", content or "").strip()
+    if not text:
+        return False
+    for name in (names if names is not None else bot_names()):
+        if not name:
+            continue
+        idx = text.find(name)
+        if idx < 0:
+            continue
+        after = text[idx + len(name):]
+        if not after:
+            return False
+        # Vocative: name followed immediately by ， ： 、 ？ ！ 你 请.
+        if after[0] in _NAME_VOCATIVE_CHARS:
+            return True
+        # Question: a question word within the next few characters.
+        if any(word in after[:6] for word in _NAME_QUESTION_WORDS):
+            return True
+        # Task: a task verb right after the name.
+        if any(after.startswith(verb) for verb in _NAME_TASK_VERBS):
+            return True
+    return False
+
+
+def _group_message_addressed(data: dict, bot_id: str | None) -> dict:
+    """Addressing verdict for a GROUP_MESSAGE_CREATE dispatch.
+
+    Returns ``{"at": bool, "name": bool, "addressed": bool}``:
+    ``at`` = the bot was @-mentioned; ``name`` = the bot's name
+    appears with context pointing at it (see
+    :func:`name_addresses_bot`); ``addressed`` = at or name.
+    Only an addressed message may be claimed, woken, or replied to;
+    anything else is context only.
+    """
+    at = _mentions_bot(data, bot_id)
+    name = name_addresses_bot(data.get("content") or "")
+    return {"at": at, "name": name, "addressed": bool(at or name)}
+
+
 def ingest_group_message(state: dict, data: dict, bot_id: str | None,
                          *, now: float | None = None,
                          images: list | None = None) -> dict | None:
     """Enqueue one GROUP_MESSAGE_CREATE dispatch payload (``d``).
 
-    With "get all group messages" enabled the gateway delivers every
-    group message (including @-mentions) as GROUP_MESSAGE_CREATE, not
-    GROUP_AT_MESSAGE_CREATE. Addressing is @-only (涛爸 2026-12-10
-    新规，全线走 @ 路线）：a group message is only enqueued when it
-    @-mentions the bot. No @ means no reply, even for general chatter
-    or a bare name mention ("小平安") — that is the point of the rule:
-    the bot never butts into a conversation it was not called into.
-    涛爸 adapts his own habit to @ every time; other bots follow the
-    same rule. ``mentions`` carries the @-mentioned users; the bot's
-    own entry has is_you=true (its id here is the group member_openid,
-    NOT the READY user id). Falls back to scanning the content for
-    the <@!id> marker.
-    Returns the new item, or None.
+    Full enqueue with a ``mentioned`` flag (v1.0.6, 涛爸 2026-12-11
+    03:12 新口径，03:57 「马上」令 — supersedes the v1.0.2 pure
+    @-only rule, under which a non-@ message was dropped at ingest
+    and the bot held no prior context when it was @'d). EVERY group
+    message is now enqueued, with ``mentioned`` =
+    ``{"at": bool, "name": bool, "addressed": bool}`` recorded on
+    the item (see :func:`_group_message_addressed`): ``at`` = the
+    bot was @-mentioned; ``name`` = the bot's name appears with
+    context pointing at it (question / task / direct address).
+    Only an addressed message (at or name) may ever be claimed,
+    woken, or replied to. A message that is neither — plain chatter,
+    or a third-person incidental name mention — is closed right here
+    at ingest as context-only (status ``done``, reason
+    ``context-only``, no reply): it stays in the queue as context
+    (checkpoint summary + increment cover it), it never blocks the
+    checkpoint high-water mark, and it can never be claimed.
+    ``mentions`` carries the @-mentioned users; the bot's own entry
+    has is_you=true (its id here is the group member_openid, NOT
+    the READY user id). Falls back to scanning the content for the
+    <@!id> marker. Returns the new item, or None (allowlist /
+    duplicate only — addressing no longer drops anything).
     """
     _ensure_adapter_state(state)
     # Debug: log the raw mention shape so the @ format can be verified
@@ -867,10 +1056,9 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
           f"content={data.get('content')!r} bot_id={bot_id} "
           f"attachments={len(data.get('attachments') or [])}", flush=True)
-    # @-only (涛爸 2026-12-10 新规）: no @ means not for us, human or
-    # bot, chatter or name mention. The bot stays silent unless called.
-    if not _mentions_bot(data, bot_id):
-        return None
+    # Addressing verdict (v1.0.6): @ OR name-with-context-pointing-at
+    # the bot. Computed BEFORE the strip below, on the raw content.
+    mentioned = _group_message_addressed(data, bot_id)
     # Strip a leading <@member_openid> marker ONLY when it is not the
     # bot's own mention. The bot's own @ is addressing evidence: if the
     # bot is @-mentioned first and we strip its marker, the queued text
@@ -897,9 +1085,18 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     data = dict(data)
     data["content"] = content
     # Same enqueue path as a group @-mention (same GroupMessage shape).
-    # The @-only check above already passed, so this is addressed.
-    return ingest_group_at(state, data, now=now, mentioned_bot=True,
-                           images=images)
+    item = ingest_group_at(state, data, now=now, mentioned_bot=mentioned["at"],
+                           images=images, mentioned=mentioned)
+    if item is not None and not mentioned["addressed"]:
+        # Context only: close at ingest so it can never be claimed,
+        # woken, or replied to. It stays in the queue as context;
+        # replied_at stays None (no reply went out), and done_reason
+        # records why it was closed, so the audit trail can tell
+        # context-only items from answered ones.
+        item["status"] = "done"
+        item["done_at"] = now if now is not None else time.time()
+        item["done_reason"] = "context-only"
+    return item
 
 
 def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
@@ -933,6 +1130,14 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
         item_class=queue_core.CLASS_REQUEST, now=now,
     )
     _attach_images(item, images)
+    if item is not None:
+        # A DM is addressed to the bot by definition (no @ possible
+        # in private chat); record the name check for the record.
+        item["mentioned"] = {
+            "at": False,
+            "name": name_addresses_bot(data.get("content") or ""),
+            "addressed": True,
+        }
     return item
 
 
@@ -957,6 +1162,13 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         "sender_name": item.get("sender_name", ""),
         "is_bot": item.get("is_bot", False),
         "text": item.get("text", ""),
+        # Addressing verdict (v1.0.6): {"at", "name", "addressed"}.
+        # Items queued before v1.0.6 carry no field; a claimed item
+        # was addressed by construction under every rule so far, so
+        # the default is addressed=True.
+        "mentioned": item.get("mentioned") or {
+            "at": True, "name": False, "addressed": True,
+        },
         # Inbound images (v1.0.5): metadata + local path per image
         # (never the bytes). Empty for text-only items and for items
         # queued before v1.0.5.
@@ -1356,14 +1568,17 @@ def run_daemon(app_id: str, secret: str) -> int:
 
     def _should_collect_images(event_type: str, data: dict) -> bool:
         """Gate for inbound image downloads: only fetch images for a
-        message that will actually be enqueued. Downloading for a
-        message the bridge is about to drop (no @, non-owner DM)
-        would store other people's pictures for nothing.
+        message that will actually be enqueued. Since v1.0.6 every
+        group message is enqueued (addressed ones as work,
+        context-only ones as context), images are fetched for every
+        group message — a screenshot posted now is context when the
+        bot is @'d about it later. Non-owner DMs are still dropped
+        at ingest, so their images are never fetched.
         """
         if event_type == EV_GROUP_AT:
             return True
         if event_type == EV_GROUP:
-            return _mentions_bot(data, bot_id_holder["id"])
+            return True
         if event_type == EV_C2C:
             try:
                 state = store.load()
@@ -1485,6 +1700,7 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
     if not text:
         return {"ok": False, "stage": "input"}
     limiter = limiter or RateLimiter()
+    sender_id = None
     with store.transaction() as state:
         _ensure_adapter_state(state)
         item = queue_core.find_item(state, PLATFORM, external_id)
@@ -1502,12 +1718,23 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             return {"ok": False, "stage": "rate_limited"}
         if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
             return {"ok": False, "stage": "stale"}
+        # Who asked, for the auto-@ below: the sender's group
+        # member_openid (group items only; C2C has nobody to @).
+        sender_id = item.get("sender_id")
     # Fence is in. The send itself is outside the transaction (network).
     try:
         access_token, _expires = get_access_token(app_id, secret)
         if scope == "group":
+            # Reply to whoever asked: @ the sender so they see the
+            # reply (涛爸 2026-12-11 03:57). Skip the marker when the
+            # reply text already @'s them (never double-@).
+            mentions = (
+                [sender_id] if sender_id
+                and not _already_mentions(text, sender_id) else None
+            )
             result = send_group_message(
-                access_token, chat_id, text, msg_id=external_id, msg_seq=1
+                access_token, chat_id, text, msg_id=external_id, msg_seq=1,
+                mentions=mentions,
             )
         else:
             result = send_c2c_message(

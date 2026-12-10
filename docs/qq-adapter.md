@@ -66,6 +66,24 @@ established: the item stays in `sending` for operator reconciliation —
 never auto-retried. Only use `--send-failed` when QQ explicitly refused
 the send.
 
+### Auto-@ and msg_type (v1.0.6)
+
+A reply @'s whoever asked, so they see it (涛爸 2026-12-11 03:57:
+「你@他，否则他看不到回复」). The send layer builds the @ marker
+itself — `send_group_message` / `send_c2c_message` take a `mentions`
+list of group member_openids, and `--send-fenced` passes the queued
+item's sender automatically (skipped when the reply text already @'s
+them; never double-@). Callers never hand-write `<@...>` in the text.
+
+@ rendering needs `msg_type 2` (markdown). `msg_type 0` (plain text)
+renders an @ as the raw number string — a confirmed bug (曦仔
+2026-12-10 22:43, msg_type 2 tested). Text sends therefore default
+to `msg_type 2`; `QQ_BRIDGE_MSG_TYPE=0` switches back to plain text.
+NOTE: 涛爸 has not yet personally confirmed 曦仔's msg_type 2 render
+test — the default is set on 涛爸's 「马上」 fix order for the @
+problem, and is called final only once he confirms the rendering.
+Image sends (`msg_type 7`) are untouched.
+
 Other operator commands (same semantics as Telegram's):
 `--sending`, `--release`, `--purge-expired`, `--adopt <owner QQ openid>`.
 
@@ -144,18 +162,27 @@ open — propose 7 days + a cleanup sweep, to confirm with 曦仔.
 - C2C private messages (`C2C_MESSAGE_CREATE`): only the adopted owner's
   DMs are enqueued (`--adopt <owner user openid>`); other senders are
   dropped. Owner DMs are always protected requests.
-- Full group messages (`GROUP_MESSAGE_CREATE`): **@-only** (涛爸
-  2026-12-10 新规，全线走 @ 路线）. A group message is only
-  enqueued when it @-mentions the bot. No @ means no reply — not
-  for general chatter, not for a bare name mention ("小平安"). The
-  bot never butts into a conversation it was not called into.
-  涛爸 adapts his own habit to @ every time; other bots follow the
-  same rule. (Supersedes the 2026-12-10 "no @ needed" rule and the
-  "@ someone else → drop" narrowing, both now subsumed by @-only.)
-  Private (C2C) messages are unaffected: a DM is addressed to the
-  bot by definition, no @ possible or needed, and is always replied
-  to. Because un-@ group chatter no longer enters the queue or
-  occupies the responder, private replies get faster.
+- Full group messages (`GROUP_MESSAGE_CREATE`): **full enqueue with
+  a `mentioned` flag** (v1.0.6, 涛爸 2026-12-11 03:12 新口径，
+  03:57 「马上」令 — supersedes the v1.0.2 pure @-only rule, under
+  which a non-@ message was dropped at ingest and the bot held no
+  prior context when it was @'d). EVERY group message is enqueued,
+  with `mentioned` = `{"at", "name", "addressed"}` on the item:
+  `at` = the bot was @-mentioned; `name` = the bot's name
+  (「小平安」) appears with context pointing at it — a question, a
+  task, a direct address （「小平安，这个怎么做？」「小平安帮我修
+  一下桥」); `addressed` = at or name. Only an addressed message
+  may ever be claimed, woken, or replied to. A message that is
+  neither — plain chatter, or a third-person incidental name
+  mention （「小平安还没回」「问小平安」) — is closed at ingest
+  as context-only (status `done`, reason `context-only`, no reply):
+  it stays in the queue as context (checkpoint summary + increment
+  cover it) and can never be claimed. The wake payload carries
+  `mentioned` per item. Private (C2C) messages are unaffected: a DM
+  is addressed to the bot by definition, no @ possible or needed,
+  and is always replied to. (Supersedes v1.0.2 @-only; the
+  2026-12-10 "no @ needed" rule and the "@ someone else → drop"
+  narrowing are both subsumed.)
 - Images in a message (group or C2C) arrive as `attachments` and
   are downloaded to `~/.local/state/qq-bridge/images/` and recorded
   on the item (see "Inbound images (v1.0.5)" above); an image-only

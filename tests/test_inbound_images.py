@@ -299,15 +299,21 @@ class TestIngestWithImages(unittest.TestCase):
         self.assertEqual(item["text"], "<@!MEMBER_BOT> [图片：pic.jpg]")
         self.assertEqual(len(item["images"]), 1)
 
-    def test_group_message_without_mention_drops_image_too(self):
+    def test_group_message_without_mention_keeps_image_as_context(self):
+        # v1.0.6 full enqueue: a picture message with no @ is no
+        # longer dropped — it is enqueued as context-only (done at
+        # ingest), image and all, so the picture is on record when
+        # the bot is @'d about it later. It is never claimed/woken.
         state = _fresh_state()
         data = _group_msg_data(attachments=[_attachment()])
         data["mentions"] = []
         images = self._collect(data, downloader=FakeDownloader())
         item = qq_adapter.ingest_group_message(
             state, data, BOT_USER_ID, images=images)
-        self.assertIsNone(item)
-        self.assertEqual(state["queue"], [])
+        self.assertIsNotNone(item)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["done_reason"], "context-only")
+        self.assertEqual(len(item["images"]), 1)
 
     def test_c2c_image_enqueues_for_owner(self):
         state = _fresh_state()

@@ -204,16 +204,22 @@ class TestIngest(unittest.TestCase):
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
         self.assertIsNotNone(item)
 
-    def test_group_message_without_mention_is_dropped(self):
-        # @-only (涛爸 2026-12-10 新规，全线走 @ 路线）: plain group
-        # chatter with no @ is dropped, not enqueued. The bot stays
-        # silent unless called.
+    def test_group_message_without_mention_is_context_only(self):
+        # v1.0.6 full enqueue: plain group chatter with no @ is
+        # enqueued as context, not dropped — but closed at ingest as
+        # context-only (done, never claimed/woken/replied), so the
+        # bot still stays silent unless called.
         state = _fresh_state()
         data = _group_at_data(message_id="GM3", content="大家好")
         data["mentions"] = []
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
-        self.assertIsNone(item)
-        self.assertEqual(len(state["queue"]), 0)
+        self.assertIsNotNone(item)
+        self.assertEqual(len(state["queue"]), 1)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["done_reason"], "context-only")
+        self.assertIsNone(item["replied_at"])
+        self.assertEqual(item["mentioned"],
+                         {"at": False, "name": False, "addressed": False})
 
     def test_group_message_without_bot_id_is_you_enqueues(self):
         # is_you needs no bot_id: the gateway marks the bot's own
@@ -226,41 +232,52 @@ class TestIngest(unittest.TestCase):
         item = qq_adapter.ingest_group_message(state, data, None)
         self.assertIsNotNone(item)
 
-    def test_human_name_mention_without_at_is_dropped(self):
-        # @-only (涛爸 2026-12-10 新规）: naming the bot ("小平安")
-        # without @ is not a call. No @ means no reply.
+    def test_human_name_mention_without_at_is_addressed(self):
+        # v1.0.6 (涛爸 2026-12-11 03:12 新口径）: naming the bot
+        # (\"小平安\") with context pointing at it — here a vocative
+        # ， plus a question — IS a call, even without @. It enqueues
+        # as pending work (claimable), not context-only.
         state = _fresh_state()
         data = _group_at_data(message_id="GM5", content="小平安，这个怎么做？")
         data["mentions"] = []
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
-        self.assertIsNone(item)
-        self.assertEqual(len(state["queue"]), 0)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["mentioned"],
+                         {"at": False, "name": True, "addressed": True})
 
-    def test_human_mention_of_someone_else_is_dropped(self):
+    def test_human_mention_of_someone_else_is_context_only(self):
         # A human message that @-mentions someone else (and not the
         # bot) is a conversation with that person, not with the bot.
         # Do not butt in (2026-12-10 涛爸: "为什么我和曦仔对话，
-        # 你也要接话").
+        # 你也要接话"). v1.0.6: it is enqueued as context-only
+        # (done at ingest), not dropped — the context stays, the
+        # reply never happens.
         state = _fresh_state()
         data = _group_at_data(message_id="GM5b", content="好了")
         data["mentions"] = [{"id": "XIZAI_MEMBER_OPENID",
                              "is_you": False, "bot": True,
                              "username": "曦仔"}]
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
-        self.assertIsNone(item)
-        self.assertEqual(len(state["queue"]), 0)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["done_reason"], "context-only")
+        self.assertEqual(item["mentioned"],
+                         {"at": False, "name": False, "addressed": False})
 
-    def test_bot_sender_without_at_is_dropped(self):
+    def test_bot_sender_without_at_is_context_only(self):
         # Bot-to-bot is always @: a message from another bot that does
-        # not @ us is not for us.
+        # not @ us is not for us. v1.0.6: it is enqueued as
+        # context-only (done at ingest), not dropped.
         state = _fresh_state()
         data = _group_at_data(message_id="GM6", content="大家好")
         data["mentions"] = []
         data["author"] = {"member_openid": "OTHER_BOT",
                           "username": "other-bot", "bot": True}
         item = qq_adapter.ingest_group_message(state, data, BOT_USER_ID)
-        self.assertIsNone(item)
-        self.assertEqual(len(state["queue"]), 0)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["done_reason"], "context-only")
 
     def test_bot_sender_with_at_enqueues(self):
         state = _fresh_state()
