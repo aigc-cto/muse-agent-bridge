@@ -542,11 +542,29 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     # bot, chatter or name mention. The bot stays silent unless called.
     if not mentioned:
         return None
-    # Strip the leading <@member_openid> marker so the queued text is
-    # just what the user typed.
+    # Strip a leading <@member_openid> marker ONLY when it is not the
+    # bot's own mention. The bot's own @ is addressing evidence: if the
+    # bot is @-mentioned first and we strip its marker, the queued text
+    # looks like it only @'s someone else, and the responder then
+    # misreads the item as not-addressed (2026-12-10 23:55 涛爸漏回：
+    # @小平安排第一被剥掉，只剩 @小月亮 @曦仔，误判 not-addressed)。
+    # The bot's group member_openid comes from the mentions entry with
+    # is_you=true; fall back to bot_id (READY user id) if absent.
     content = data.get("content") or ""
     import re as _re
-    content = _re.sub(r"^<@[^>]+>\s*", "", content)
+    bot_member_id = None
+    for entry in data.get("mentions") or []:
+        if isinstance(entry, dict) and entry.get("is_you") is True:
+            bot_member_id = str(entry.get("id"))
+            break
+    if bot_member_id is None and bot_id:
+        bot_member_id = str(bot_id)
+    _m = _re.match(r"^<@!?([^>]+)>\s*", content)
+    if _m and bot_member_id and str(_m.group(1)) == bot_member_id:
+        # Leading marker is the bot's own @: keep it as addressing evidence.
+        pass
+    else:
+        content = _re.sub(r"^<@[^>]+>\s*", "", content, count=1)
     data = dict(data)
     data["content"] = content
     # Same enqueue path as a group @-mention (same GroupMessage shape).

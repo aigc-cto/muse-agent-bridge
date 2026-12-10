@@ -150,8 +150,52 @@ class TestIngest(unittest.TestCase):
             state, data, "7354235741691447345")
         self.assertIsNotNone(item)
         self.assertEqual(item["external_id"], "GM1b")
-        # The <@...> marker is stripped; only the typed text remains.
-        self.assertEqual(item["text"], "来")
+        # The bot's own <@...> marker is KEPT as addressing evidence:
+        # stripping it when the bot is @-mentioned first makes the
+        # queued text look like it only @'s someone else, and the
+        # responder then misreads the item as not-addressed
+        # (2026-12-10 23:55 涛爸漏回事故）.
+        self.assertEqual(
+            item["text"], "<@0D66CB39C9D322EC4D2F828FDB729C8A> 来")
+
+    def test_group_message_multi_mention_keeps_bot_marker(self):
+        # Regression for 2026-12-10 23:55 涛爸漏回：bot @-mentioned
+        # FIRST, then others. The bot's marker must survive the
+        # strip, or the responder sees only @小月亮 @曦仔 and closes
+        # the item as not-addressed.
+        state = _fresh_state()
+        data = _group_at_data(
+            message_id="GM1c",
+            content="<@0D66CB39C9D322EC4D2F828FDB729C8A> "
+                    "<@AAAA> <@BBBB> 项目牛头不对马嘴")
+        data["mentions"] = [
+            {"bot": True, "id": "0D66CB39C9D322EC4D2F828FDB729C8A",
+             "is_you": True, "username": "小平安"},
+            {"id": "AAAA", "username": "小月亮"},
+            {"id": "BBBB", "username": "曦仔"},
+        ]
+        item = qq_adapter.ingest_group_message(
+            state, data, "7354235741691447345")
+        self.assertIsNotNone(item)
+        self.assertIn("0D66CB39C9D322EC4D2F828FDB729C8A", item["text"])
+
+    def test_group_message_leading_other_mention_stripped(self):
+        # Leading @ of someone else is still stripped for a clean
+        # text; the bot's marker (later in the text) is untouched.
+        state = _fresh_state()
+        data = _group_at_data(
+            message_id="GM1d",
+            content="<@AAAA> <@0D66CB39C9D322EC4D2F828FDB729C8A> 你好")
+        data["mentions"] = [
+            {"id": "AAAA", "username": "小月亮"},
+            {"bot": True, "id": "0D66CB39C9D322EC4D2F828FDB729C8A",
+             "is_you": True, "username": "小平安"},
+        ]
+        item = qq_adapter.ingest_group_message(
+            state, data, "7354235741691447345")
+        self.assertIsNotNone(item)
+        self.assertNotIn("<@AAAA>", item["text"])
+        self.assertIn("0D66CB39C9D322EC4D2F828FDB729C8A", item["text"])
 
     def test_group_message_with_at_marker_in_content_enqueues(self):
         state = _fresh_state()
