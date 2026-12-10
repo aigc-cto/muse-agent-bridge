@@ -276,12 +276,41 @@ def api_post(path: str, access_token: str, body: dict) -> dict:
 # msg_type 2 render test — this default is set on 涛爸's 「马上」 fix
 # order for the @ problem, and is called final only once he confirms
 # the rendering. Image sends (msg_type 7) are untouched.
+#
+# msg_type 2 body shape (v1.0.7 fix): the QQ API takes the text in
+# ``markdown.content``, NOT in a top-level ``content`` field — that
+# field is only valid for msg_type 0. v1.0.6 sent
+# {"msg_type": 2, "content": "..."} and the API rejected every plain
+# text send with HTTP 400 「无效 markdown content」 (code 40034011);
+# 涛爸's 04:19 name-mention reply got stuck in sending for exactly
+# this reason. Correct shape (three independent sources agree —
+# Koishi docs, DSH hub plugin docs, linux.do guide):
+# {"msg_type": 2, "markdown": {"content": "..."}}.
+# Plain text is valid markdown content (markdown is a superset of
+# plain text), so no escaping is needed. _text_body() builds the
+# body per msg_type so no caller can get the shape wrong again.
 # --------------------------------------------------------------------------
 
 def default_msg_type() -> int:
     """msg_type for text sends: 2 (markdown) unless
     QQ_BRIDGE_MSG_TYPE overrides it (0 = plain text)."""
     return _env_int("QQ_BRIDGE_MSG_TYPE", 2)
+
+
+def _text_body(content: str, msg_type: int, msg_seq: int) -> dict:
+    """Request body for a text send, shaped per msg_type.
+
+    msg_type 2 (markdown): {"msg_type": 2, "markdown": {"content": ...}}.
+    msg_type 0 (plain text): {"msg_type": 0, "content": ...}.
+    A top-level "content" with msg_type 2 is rejected by the API
+    (HTTP 400 无效 markdown content) — see the v1.0.7 fix note above.
+    """
+    body: dict = {"msg_type": msg_type, "msg_seq": msg_seq}
+    if msg_type == 2:
+        body["markdown"] = {"content": content}
+    else:
+        body["content"] = content
+    return body
 
 
 def mention(openid: str) -> str:
@@ -324,15 +353,17 @@ def send_group_message(access_token: str, group_openid: str, content: str,
     content via :func:`mention` — replying to someone's question @'s
     them so they see it. ``msg_type`` defaults to
     :func:`default_msg_type` (2, markdown; 0 = plain text via
-    QQ_BRIDGE_MSG_TYPE=0). Returns the created message object
+    QQ_BRIDGE_MSG_TYPE=0). The body is shaped per msg_type by
+    :func:`_text_body` (msg_type 2 carries ``markdown.content``).
+    Returns the created message object
     (has ``id``). The bot must be online (gateway connected) for the
     send to be accepted.
     """
-    body: dict = {
-        "msg_type": default_msg_type() if msg_type is None else msg_type,
-        "content": _with_mentions(content, mentions),
-        "msg_seq": msg_seq,
-    }
+    body: dict = _text_body(
+        _with_mentions(content, mentions),
+        default_msg_type() if msg_type is None else msg_type,
+        msg_seq,
+    )
     if msg_id:
         body["msg_id"] = msg_id
     return api_post(f"/v2/groups/{group_openid}/messages", access_token, body)
@@ -345,12 +376,13 @@ def send_c2c_message(access_token: str, user_openid: str, content: str,
     group; proactive C2C is 1/day, so the CLI path is always a passive
     reply (msg_id set). ``mentions`` is accepted for symmetry but
     ignored: there is nobody to @ in a private chat. ``msg_type``
-    defaults to :func:`default_msg_type` (2, markdown)."""
-    body: dict = {
-        "msg_type": default_msg_type() if msg_type is None else msg_type,
-        "content": content,
-        "msg_seq": msg_seq,
-    }
+    defaults to :func:`default_msg_type` (2, markdown). The body is
+    shaped per msg_type by :func:`_text_body`."""
+    body: dict = _text_body(
+        content,
+        default_msg_type() if msg_type is None else msg_type,
+        msg_seq,
+    )
     if msg_id:
         body["msg_id"] = msg_id
     return api_post(f"/v2/users/{user_openid}/messages", access_token, body)

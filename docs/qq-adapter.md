@@ -84,6 +84,15 @@ test — the default is set on 涛爸's 「马上」 fix order for the @
 problem, and is called final only once he confirms the rendering.
 Image sends (`msg_type 7`) are untouched.
 
+Body shape (v1.0.7 fix): `msg_type 2` carries the text in
+`markdown.content`, NOT in a top-level `content` field — that field
+is only valid for `msg_type 0`. v1.0.6 sent
+`{"msg_type": 2, "content": "..."}` and the API rejected every plain
+text send with HTTP 400 「无效 markdown content」 (code 40034011).
+`_text_body()` builds the body per msg_type so callers cannot get
+the shape wrong again. Plain text is valid markdown content
+(markdown is a superset of plain text), so no escaping is needed.
+
 Other operator commands (same semantics as Telegram's):
 `--sending`, `--release`, `--purge-expired`, `--adopt <owner QQ openid>`.
 

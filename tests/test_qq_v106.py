@@ -272,20 +272,25 @@ class TestSendMention(unittest.TestCase):
         body = self._capture_send(
             qq_adapter.send_group_message, GROUP_OPENID, "hi")
         self.assertEqual(body["msg_type"], 2)
-        self.assertEqual(body["content"], "hi")
+        self.assertEqual(body["markdown"]["content"], "hi")
+        self.assertNotIn("content", body)
         self.assertNotIn("msg_id", body)
 
     def test_send_group_mentions_prepended(self):
         body = self._capture_send(
             qq_adapter.send_group_message, GROUP_OPENID, "hi",
             mentions=["MEMBER1", "MEMBER2"])
-        self.assertEqual(body["content"], "<@!MEMBER1> <@!MEMBER2> hi")
+        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> <@!MEMBER2> hi")
+        self.assertNotIn("content", body)
 
     def test_send_group_msg_type_env_override(self):
         with mock.patch.dict(os.environ, {"QQ_BRIDGE_MSG_TYPE": "0"}):
             body = self._capture_send(
                 qq_adapter.send_group_message, GROUP_OPENID, "hi")
         self.assertEqual(body["msg_type"], 0)
+        # msg_type 0 carries the text in top-level "content".
+        self.assertEqual(body["content"], "hi")
+        self.assertNotIn("markdown", body)
 
     def test_send_group_passive_reply_keeps_msg_id(self):
         body = self._capture_send(
@@ -293,7 +298,8 @@ class TestSendMention(unittest.TestCase):
             msg_id="M1", mentions=["MEMBER1"])
         self.assertEqual(body["msg_type"], 2)
         self.assertEqual(body["msg_id"], "M1")
-        self.assertEqual(body["content"], "<@!MEMBER1> hi")
+        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> hi")
+        self.assertNotIn("content", body)
 
     def test_send_c2c_defaults_msg_type_2_and_ignores_mentions(self):
         body = self._capture_send(
@@ -301,7 +307,8 @@ class TestSendMention(unittest.TestCase):
             mentions=["MEMBER1"])
         self.assertEqual(body["msg_type"], 2)
         # No @ in a private chat: mentions are accepted but ignored.
-        self.assertEqual(body["content"], "hi")
+        self.assertEqual(body["markdown"]["content"], "hi")
+        self.assertNotIn("content", body)
 
     def test_already_mentions_guard(self):
         self.assertTrue(qq_adapter._already_mentions("<@!MEMBER1> hi", "MEMBER1"))
@@ -353,7 +360,8 @@ class TestSendFencedAutoMention(unittest.TestCase):
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
         self.assertEqual(body["msg_type"], 2)
         # Sender of the queued item is MEMBER1 (see _group_data).
-        self.assertEqual(body["content"], "<@!MEMBER1> 这样做")
+        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> 这样做")
+        self.assertNotIn("content", body)
         self.assertEqual(body["msg_id"], "M1")
 
     def test_fenced_group_reply_no_double_mention(self):
@@ -361,7 +369,8 @@ class TestSendFencedAutoMention(unittest.TestCase):
         result, body = self._send(
             "M1", batch["claim_token"], "<@!MEMBER1> 这样做")
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
-        self.assertEqual(body["content"], "<@!MEMBER1> 这样做")
+        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> 这样做")
+        self.assertNotIn("content", body)
 
     def test_fenced_c2c_reply_has_no_mention(self):
         with self.store.transaction() as state:
@@ -376,7 +385,8 @@ class TestSendFencedAutoMention(unittest.TestCase):
             batch = queue_core.claim_batch(state, platform="qq")
         result, body = self._send("C2C1", batch["claim_token"], "hi there")
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
-        self.assertEqual(body["content"], "hi there")
+        self.assertEqual(body["markdown"]["content"], "hi there")
+        self.assertNotIn("content", body)
 
 
 class TestHookWakeDetermination(unittest.TestCase):
