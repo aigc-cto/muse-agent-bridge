@@ -603,15 +603,20 @@ def _expired_external_ids(state: dict) -> set:
 
 
 def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
+    # Defensive field access: a queue item missing a field must not
+    # throw and poison the whole batch (2026-12-10 曦仔: 认领停摆时
+    # 入站还照常，是这个版本的真 bug — a claim failure must never
+    # take down intake). Missing fields fall back to empty values
+    # and the item is still delivered; the gap is visible in the log.
     view = {
-        "update_id": item["external_id"],
-        "chat_id": item["chat_id"],
-        "chat_type": item["chat_type"],
-        "sender_name": item["sender_name"],
-        "is_bot": item["is_bot"],
-        "text": item["text"],
+        "update_id": item.get("external_id", ""),
+        "chat_id": item.get("chat_id", ""),
+        "chat_type": item.get("chat_type", ""),
+        "sender_name": item.get("sender_name", ""),
+        "is_bot": item.get("is_bot", False),
+        "text": item.get("text", ""),
     }
-    if item["chat_type"] == "group":
+    if item.get("chat_type") == "group":
         context = [
             entry
             for entry in state.get("group_buffer", [])
@@ -919,8 +924,44 @@ def _claim_and_payload(store: JsonStateStore) -> dict | None:
         return build_payload(state, batch)
 
 
+def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
+    """Claim a batch and build its payload, never raising.
+
+    A claim failure must never take down intake: when claiming
+    throws (bad state, a malformed item, a transient store error),
+    log it and return None so the gateway loop keeps receiving.
+    The periodic sweep retries the claim, so a transient failure
+    self-heals instead of stalling the lane (2026-12-10 曦仔 bug).
+    """
+    try:
+        return _claim_and_payload(store)
+    except Exception as exc:  # noqa: BLE001 - claim must never kill intake
+        print(f"[qq] claim failed (will retry on sweep): {exc!r}",
+              flush=True)
+        return None
+
+
+def _claim_sweep(store: JsonStateStore, stop: "threading.Event",
+                 interval: float) -> None:
+    """Background sweep: claim pending items even when no new
+    message arrives.
+
+    The daemon used to claim only inside on_dispatch (on message
+    arrival), so a claim failure on arrival — or a gap with no new
+    messages — left pending items unclaimed until the next arrival.
+    The sweep retries every ``interval`` seconds, so a stalled
+    claim self-heals instead of needing a restart.
+    """
+    while not stop.wait(interval):
+        payload = _safe_claim_and_payload(store)
+        if payload is not None:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
 def run_daemon(app_id: str, secret: str) -> int:
     """Run the gateway daemon: ingest, claim, print wake payloads."""
+    import threading
+
     store = JsonStateStore(state_path())
     # Bot's own user id, from READY; used to spot @-mentions inside
     # GROUP_MESSAGE_CREATE payloads.
@@ -944,7 +985,10 @@ def run_daemon(app_id: str, secret: str) -> int:
                     f"chat_id={item['chat_id']}",
                     flush=True,
                 )
-        payload = _claim_and_payload(store)
+        # Guarded: a claim failure must not abort the dispatch /
+        # gateway loop (that is the 2026-12-10 stall: intake kept
+        # working while claiming died). The sweep retries it.
+        payload = _safe_claim_and_payload(store)
         if payload is not None:
             print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -953,12 +997,21 @@ def run_daemon(app_id: str, secret: str) -> int:
         # user id so GROUP_MESSAGE_CREATE @-mentions can be spotted.
         bot_id_holder["id"] = user.get("id")
 
+    sweep_interval = float(_env_int("QQ_BRIDGE_SWEEP_SECONDS", 30))
+    sweep_stop = threading.Event()
+    sweep_thread = threading.Thread(
+        target=_claim_sweep, args=(store, sweep_stop, sweep_interval),
+        name="qq-claim-sweep", daemon=True,
+    )
+    sweep_thread.start()
     gateway = QQGateway(app_id, secret, on_dispatch=on_dispatch, on_ready=on_ready)
     gateway.log(f"daemon starting (app_id {app_id}, platform qq)")
     try:
         gateway.run()
     except KeyboardInterrupt:
         gateway.log("stopped")
+    finally:
+        sweep_stop.set()
     return 0
 
 

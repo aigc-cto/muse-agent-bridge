@@ -268,6 +268,51 @@ class TestPayload(unittest.TestCase):
         with self.assertRaises(ValueError):
             qq_adapter.build_payload(state, batch)
 
+    def test_payload_item_missing_fields_defaults(self):
+        # 2026-12-10 曦仔 bug: a malformed queue item must not throw
+        # and poison the whole claim batch. Missing fields fall back
+        # to empty values.
+        state = _fresh_state()
+        item = {"external_id": "M1", "platform": "qq"}
+        view = qq_adapter._payload_item(state, item, set())
+        self.assertEqual(view["update_id"], "M1")
+        self.assertEqual(view["chat_id"], "")
+        self.assertEqual(view["text"], "")
+        self.assertFalse(view["is_bot"])
+
+    def test_safe_claim_returns_none_on_error(self):
+        # A claim failure must never raise out of the daemon's
+        # dispatch path (that is the stall: intake kept working
+        # while claiming died). _safe_claim_and_payload swallows it.
+        store = mock.Mock()
+        with mock.patch.object(
+                qq_adapter, "_claim_and_payload",
+                side_effect=RuntimeError("boom")):
+            self.assertIsNone(qq_adapter._safe_claim_and_payload(store))
+
+    def test_claim_sweep_claims_pending(self):
+        # The background sweep claims a pending item even with no new
+        # message arriving, so a stalled claim self-heals.
+        import threading
+        from bridge_core.store import JsonStateStore
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "state.json")
+            store = JsonStateStore(path)
+            with store.transaction() as state:
+                qq_adapter._ensure_adapter_state(state)
+                qq_adapter.ingest_group_at(state, _group_at_data())
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=qq_adapter._claim_sweep,
+                args=(store, stop, 0.05), daemon=True)
+            thread.start()
+            thread.join(timeout=2)
+            stop.set()
+            thread.join(timeout=2)
+            with store.transaction() as state:
+                self.assertEqual(
+                    state["queue"][0]["status"], "claimed")
+
 
 class TestRateLimiter(unittest.TestCase):
     def setUp(self):

@@ -115,6 +115,21 @@ and sent to the owner's C2C as `msg_type 7`, message id returned ok.
   33554433). Do not enable bits 26/27/4 unless the bot enables them —
   the gateway rejects Identify with op 9.
 
+## Claim stall fix (v1.0.1)
+
+2026-12-10 曦仔: the claim thread stalled while intake kept working
+(messages only came in, never went out), fixed only by restarting.
+Root cause: the daemon claimed only inside on_dispatch (on message
+arrival), and a claim failure aborted the gateway loop, so claiming
+died while intake survived. Fix (v1.0.1):
+- `_safe_claim_and_payload` wraps the claim: a failure is logged and
+  returns None instead of aborting the dispatch/gateway loop.
+- A background sweep thread (`QQ_BRIDGE_SWEEP_SECONDS`, default 30s)
+  claims pending items even with no new message arriving, so a
+  stalled claim self-heals instead of needing a restart.
+- `_payload_item` reads fields defensively (`.get` with defaults),
+  so one malformed queue item cannot poison the whole batch.
+
 ## Rate limits
 
 Per bot: passive group reply 5/min, proactive group 10/min, proactive
