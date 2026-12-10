@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.8**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.9**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Fly.io），各自 AppSecret 分开存。
 
@@ -99,7 +99,7 @@ git checkout main
 git pull --ff-only fork main
 ```
 
-查版本（现网最新是 **1.0.8**）：
+查版本（现网最新是 **1.0.9**）：
 
 ```sh
 cat VERSION
@@ -107,7 +107,7 @@ git log --oneline -3
 git tag | tail -3
 ```
 
-`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.8` / `v1.0.8`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.9` / `v1.0.9`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
 
 工作区必须干净（本地改动没提交会挡住自动更新）：
 
@@ -226,6 +226,8 @@ cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq
 
 **必须设自己的 bot 名（不设就永远认不出只喊名字）：**名字匹配默认只认「小平安」。你的 bot 叫别的名字，必须在 unit 里加一行 `Environment=QQ_BRIDGE_BOT_NAMES=<你的bot名>`（多个名字用英文逗号隔开），否则群里只喊名字不 @ 的话永远匹配不到、不会唤醒（2026-12-11 曦仔那台就是这么漏的：没设这行，`bot_names()` 永远返回默认名「小平安」）。改完 `systemctl daemon-reload && systemctl restart qq-bridge.service`。
 
+**v1.0.9 起名字匹配放宽了（2026-12-11 涛爸只喊名字实测漏认后修的）：**重复喊名（「曦仔 曦仔…」）、名字后空格（「曦仔 升级好了吗」）、句末疑问词（「需要我协助什么？」里的「什么」）都能认出来了；追回复的跟进句（「还没回，你倒是说句话啊」）也能走上下文兜底。但第三人称照样不回（「小平安还没回」「你问问他」）。升级后请涛爸只喊名字复测一遍。
+
 装上去：
 
 ```sh
@@ -309,7 +311,7 @@ python3 -m bridge_core.update --apply
 >
 > **还没做的三件（缺一件都接不上）：**① 终端接线——hook 与常驻回复员仍走本地 `state.json`，还没改调云 API；② 部署——Fly 评估结论是能跑（须 `auto_stop_machines = "off"`，一台 shared-cpu-1x 1GB 跑 12 个进程，secret 走 `fly secrets`），但 Fly 环境细节等曦仔给，部署未定；③ 云仓库还没建，v2.0.0 的 tag 已打、没推远程。
 >
-> 在这三件落定之前，**新 bot 仍按第 4 节在本地跑 v1.0.8 daemon + 第 5.3 节的本地终端，不要等云桥。** 本节在终端接线与部署完成后补具体接入命令（API 地址、鉴权 token 怎么领、本地终端怎么切到云 API）。
+> 在这三件落定之前，**新 bot 仍按第 4 节在本地跑 v1.0.9 daemon + 第 5.3 节的本地终端，不要等云桥。** 本节在终端接线与部署完成后补具体接入命令（API 地址、鉴权 token 怎么领、本地终端怎么切到云 API）。
 
 ### 5.3 本地终端（现网在用的，先配好）
 
@@ -329,7 +331,7 @@ python3 -m bridge_core.update --apply
 
 ### 6.1 寻址规则（先看懂，不然你会以为 bot 坏了）
 
-v1.0.8 的寻址规则是三步（涛爸 2026-12-11 定）：
+寻址规则是三步（涛爸 2026-12-11 定，v1.0.9 放宽名字匹配）：
 
 1. **认**：读上下文，知道这句是不是冲我说的（@、名字、上下文指向都算）。
 2. **判**：评估需不需要回。
@@ -396,9 +398,9 @@ QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或
 跑完第 4、6 节后，逐项打勾。全打勾才算接入完成。
 
 ```sh
-# 1. 版本是最新的吗？（现网 1.0.8）
+# 1. 版本是最新的吗？（现网 1.0.9）
 cd ~/workspace/muse-agent-bridge && cat VERSION
-# 期望：1.0.8
+# 期望：1.0.9
 curl -s https://raw.githubusercontent.com/aigc-cto/muse-agent-bridge/main/VERSION
 # 期望：和本地一致。不一致就跑 python3 -m bridge_core.update --apply
 
@@ -408,7 +410,7 @@ git status --short
 
 # 3. 最近 3 个 commit 是什么？
 git log --oneline -3
-# 期望：第一行是 482afc0（v1.0.8）或更新
+# 期望：第一行是 ae07123（v1.0.9）或更新
 
 # 4. AppSecret 文件在吗？权限对吗？
 ls -l ~/.config/qq-bot/app-secret

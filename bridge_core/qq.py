@@ -1009,10 +1009,23 @@ _NAME_VOCATIVE_CHARS = "，：、？！,:?!你请"
 _NAME_QUESTION_WORDS = (
     "吗", "呢", "么", "怎么", "如何", "能不能", "可不可以",
     "是不是", "会不会", "要不要", "？", "?",
+    # v1.0.9: 「什么/啥/哪/谁」 — 涛爸自然人问法「需要我协助
+    # 什么？」的疑问词在句末，不补就漏认。
+    "什么", "啥", "哪", "谁", "哪里", "哪个", "哪些",
 )
+# v1.0.9: question-word window after the name, widened 6 -> 12 so
+# a sentence-final question word is still seen （「云桥环境需要
+# 我协助什么？」里「什么」在名字后第 10 个字）.
+_NAME_QUESTION_WINDOW = 12
 _NAME_TASK_VERBS = (
     "帮", "做", "修", "改", "查", "发", "报", "看", "处理", "升级",
     "测试", "确认", "回答", "回复", "解决", "弄", "写", "先", "把",
+    # v1.0.9: 「需要/要」 — 「曦仔需要我协助什么？」.
+    # Trade-off, same class as the existing 「先」: a bare statement
+    # such as 「小平安要去开会」 now wakes too. Accepted per the
+    # loosening direction (涛爸 2026-12-11: 自然人说话优先认出来）;
+    # tighten again if it misfires in practice.
+    "需要", "要",
 )
 
 
@@ -1020,28 +1033,50 @@ def name_addresses_bot(content: str, names=None) -> bool:
     """True when the content names the bot AND the surrounding
     context points at the bot (question / task / direct address).
     A bare third-person mention returns False. @ markers are
-    stripped before the check (they are not visible text)."""
+    stripped before the check (they are not visible text).
+
+    v1.0.9 (涛爸 2026-12-11 06:37 实测「曦仔 曦仔云桥环境需要
+    我协助什么？」漏认）: every occurrence of the name is
+    checked, not just the first; a space after the name counts as
+    a vocative separator (natural-human 「曦仔 升级好了吗」);
+    calling the name twice in a row （「曦仔 曦仔…」) counts as
+    addressing the bot."""
     text = re.sub(r"<@[^>]+>", "", content or "").strip()
     if not text:
         return False
     for name in (names if names is not None else bot_names()):
         if not name:
             continue
-        idx = text.find(name)
-        if idx < 0:
-            continue
-        after = text[idx + len(name):]
-        if not after:
-            return False
-        # Vocative: name followed immediately by ， ： 、 ？ ！ 你 请.
-        if after[0] in _NAME_VOCATIVE_CHARS:
-            return True
-        # Question: a question word within the next few characters.
-        if any(word in after[:6] for word in _NAME_QUESTION_WORDS):
-            return True
-        # Task: a task verb right after the name.
-        if any(after.startswith(verb) for verb in _NAME_TASK_VERBS):
-            return True
+        start = 0
+        while True:
+            idx = text.find(name, start)
+            if idx < 0:
+                break
+            start = idx + len(name)
+            after = text[idx + len(name):]
+            if not after:
+                # Name at the very end: no cue here, but a later
+                # occurrence may still address the bot.
+                continue
+            stripped = after.lstrip(" \t")
+            if not stripped:
+                continue
+            # Repeated calling: the name again right after a space
+            # is a vocative, not third person （「曦仔 曦仔…」).
+            if stripped.startswith(name):
+                return True
+            # Vocative: name followed immediately by ， ： 、 ？ ！ 你 请
+            # (a space before the cue is fine — check the stripped
+            # first character, so 「曦仔 你帮我看看」 also matches).
+            if stripped[0] in _NAME_VOCATIVE_CHARS:
+                return True
+            # Question: a question word within the next few characters.
+            if any(word in stripped[:_NAME_QUESTION_WINDOW]
+                   for word in _NAME_QUESTION_WORDS):
+                return True
+            # Task: a task verb right after the name.
+            if any(stripped.startswith(verb) for verb in _NAME_TASK_VERBS):
+                return True
     return False
 
 
@@ -1069,10 +1104,13 @@ def name_addresses_bot(content: str, names=None) -> bool:
 #       (an item with replied_at set).
 #
 # NOT context-addressed (guards, all documented with tests):
-#   - third-person talk ABOUT the bot: the bot's name appears but
-#     name_addresses_bot() is False （「小平安还没回」) — the
-#     speaker is talking about the bot to someone else, and any
-#     「你」 in the sentence belongs to that someone else;
+#   - third-person talk ABOUT the bot with no second-person
+#     address （「小平安还没回」) or with the bot handed off to
+#     a third person （「小平安还没回，你问问他」) — v1.0.9: a
+#     failed name check alone no longer blocks the context
+#     fallback; a 「你」 that is actually aimed at the bot
+#     （「小平安还没回，你倒是说句话啊」) now falls through to
+#     the directed/context checks below;
 #   - the text names another team member （「小月亮你帮我看看」)
 #     — the 「你」 is theirs, not the bot's;
 #   - no directed signal at all: a bare statement or exclamation
@@ -1091,7 +1129,16 @@ _OTHER_MEMBER_NAMES = (
     "小灵光", "小铁柱", "小旋风", "小喇叭",
 )
 
-# Words showing the speaker is chasing the bot's (missing) reply.
+# Phrases that redirect the 「你」 in a sentence to a third person
+# （「你问问他」 — the 「你」 is someone else, not the bot).
+# Used by the v1.0.9 relaxed third-person guard in
+# context_addresses_bot: a failed name check only blocks the
+# context fallback when there is no second-person address at all
+# or when the sentence hands the bot off to someone else.
+_THIRD_PERSON_REDIRECTS = (
+    "问他", "问问他", "找他", "跟他说", "告诉他", "跟他讲",
+    "问她", "问问她", "找她", "跟她说", "告诉她", "跟她讲",
+)
 _REPLY_REFERENCE_WORDS = (
     "回复", "回我", "回一下", "还没回", "没回我", "理我", "回答",
     "回话", "怎么还不", "等你",
@@ -1135,13 +1182,27 @@ def context_addresses_bot(content: str, recent: list) -> bool:
     if not text:
         return False
     # Third-person talk ABOUT the bot: the name is present but the
-    # name check says it is not addressing the bot. Any 「你」 in
-    # such a sentence belongs to whoever is being spoken to.
+    # name check says it is not addressing the bot. v1.0.9 relaxes
+    # this guard: a failed name check no longer blocks the context
+    # fallback outright (it used to return False here, which also
+    # killed genuine follow-ups such as 「小平安还没回，你倒是说
+    # 句话啊」). It still blocks when the sentence shows no
+    # second-person address at all — a pure third-person statement
+    # （「小平安还没回」) — or when it hands the bot off to a
+    # third person （「你问问他」 — the 「你」 is someone else).
+    # Anything else falls through to the directed/context checks
+    # below, which decide on their own evidence.
     for name in bot_names():
         if name and name in text and not name_addresses_bot(text):
-            return False
+            if "你" not in text and "你们" not in text:
+                return False
+            if any(marker in text for marker in _THIRD_PERSON_REDIRECTS):
+                return False
     # The 「你」 belongs to someone else when another member is named.
-    if any(other in text for other in _OTHER_MEMBER_NAMES):
+    # A bot's own names are not "another member" (on 曦仔's bot,
+    # 「曦仔」 is self, not someone else).
+    others = [o for o in _OTHER_MEMBER_NAMES if o not in bot_names()]
+    if any(other in text for other in others):
         return False
     # (a) Directed content signal: second-person 「你」 with a
     # question / task / reply reference, or a reply reference alone.
