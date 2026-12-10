@@ -57,9 +57,12 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -284,6 +287,24 @@ def send_c2c_message(access_token: str, user_openid: str, content: str,
 
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 
+# Inbound images (v1.0.5): at most this many attachments per message are
+# downloaded; the rest are recorded as skipped. The per-image size cap
+# mirrors the 3MB send cap.
+MAX_IMAGES_PER_MESSAGE = 5
+
+# Filename extensions that count as an image when content_type is
+# missing or generic. A content_type starting with "image/" also counts.
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif",
+}
+
+# Host suffixes allowed for attachment downloads (QQ/Tencent CDNs
+# only). Attachment URLs come from the gateway payload, but a crafted
+# URL must never turn the downloader into an open proxy.
+ATTACHMENT_URL_HOST_SUFFIXES = (
+    ".qq.com", ".qq.com.cn", ".qpic.cn", ".gtimg.cn", ".myqcloud.com",
+)
+
 # file_type for the /files upload endpoint: 1 image, 2 video, 3 voice,
 # 4 generic file.
 FILE_TYPE_IMAGE = 1
@@ -356,6 +377,305 @@ def send_c2c_image(access_token: str, user_openid: str, file_info: str,
     if msg_id:
         body["msg_id"] = msg_id
     return api_post(f"/v2/users/{user_openid}/messages", access_token, body)
+
+
+# --------------------------------------------------------------------------
+# Inbound images (v1.0.5): the gateway delivers a picture message with an
+# `attachments` list on the dispatch `d` (botpy MessageAttachment /
+# QQ open-message shape — verified against botpy 1.2.1's Attachment
+# type and three independent SDKs, all agreeing on the fields; the
+# exact live-payload shape is still to be confirmed from one real
+# image message, so every field here is read defensively):
+#   [{content_type, filename, url, size, width, height, ...}]
+# `url` is host+path without a scheme (https:// is added) or a full
+# https URL. Group and C2C share the shape. Files land under
+# ~/.local/state/qq-bridge/images/YYYY-MM-DD/ (home persists across
+# VM replacements; never /tmp). Only metadata + the local path are
+# stored on the queue item — never the image bytes.
+# --------------------------------------------------------------------------
+
+def default_image_dir() -> str:
+    """Local download dir for inbound images. Overridable with
+    QQ_BRIDGE_IMAGE_DIR (tests point it at a temp dir)."""
+    return os.environ.get("QQ_BRIDGE_IMAGE_DIR") or os.path.expanduser(
+        "~/.local/state/qq-bridge/images")
+
+
+def _sanitize_filename(name: str, fallback: str) -> str:
+    """Strip directories and unsafe characters from an attachment
+    filename so it can never escape the image dir."""
+    base = os.path.basename((name or "").strip()) or fallback
+    base = re.sub(r"[^A-Za-z0-9_.\-]+", "_", base)
+    base = base.strip("._") or fallback
+    if len(base) > 100:
+        stem, dot, ext = base.rpartition(".")
+        base = (stem[:90] + dot + ext) if dot else base[:100]
+    return base
+
+
+def _is_image_attachment(content_type: str, filename: str) -> bool:
+    """True when an attachment looks like an image (content_type or
+    filename extension). Anything else is recorded, not downloaded."""
+    if (content_type or "").strip().lower().startswith("image/"):
+        return True
+    ext = os.path.splitext((filename or "").lower())[1]
+    return ext in IMAGE_EXTENSIONS
+
+
+def normalize_attachment_url(url) -> str | None:
+    """Attachment `url` is host+path without a scheme in the gateway
+    payload (botpy's MessageAttachment.download does https://{url});
+    some payloads may already carry https://. Returns a full https
+    URL, or None when the value is empty/unusable."""
+    raw = (url or "").strip() if isinstance(url, str) else ""
+    if not raw:
+        return None
+    if raw.startswith("https://"):
+        return raw
+    if raw.startswith("http://"):
+        return "https://" + raw[len("http://"):]
+    if raw.startswith("//"):
+        return "https:" + raw
+    return "https://" + raw
+
+
+def _attachment_url_allowed(url: str) -> bool:
+    """SSRF guard: only https URLs on QQ/Tencent CDN hosts."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return any(
+        host == suffix.lstrip(".") or host.endswith(suffix)
+        for suffix in ATTACHMENT_URL_HOST_SUFFIXES
+    )
+
+
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only onto allowlisted QQ/Tencent hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _attachment_url_allowed(newurl):
+            raise QQError(
+                f"refusing redirect to non-QQ host: {newurl[:120]}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_attachment(url: str, dest_path: str,
+                        access_token: str | None = None,
+                        timeout: float = 30.0) -> dict:
+    """Download one attachment URL to dest_path (0600, atomic rename).
+
+    QQ's multimedia CDN (multimedia.nt.qq.com.cn) requires the bot's
+    access token (``Authorization: QQBot <token>``); other QQ CDNs
+    serve without it, so a 401/403 with the header retries once
+    without it. Reads in chunks and aborts past MAX_IMAGE_BYTES so a
+    lying Content-Length cannot blow up memory. Returns
+    ``{"size": n}``. Raises QQError on refusal/failure. Never logs
+    the token.
+    """
+    if not _attachment_url_allowed(url):
+        raise QQError(
+            f"refusing attachment download from disallowed host: "
+            f"{url[:120]}"
+        )
+    opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
+    headers = {}
+    if access_token:
+        headers["Authorization"] = f"QQBot {access_token}"
+    try:
+        resp = opener.open(
+            urllib.request.Request(url, headers=headers), timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if access_token and exc.code in (401, 403):
+            # Retry once without the auth header (public CDN URL).
+            try:
+                resp = opener.open(
+                    urllib.request.Request(url), timeout=timeout)
+            except Exception as exc2:  # noqa: BLE001 - report, don't crash
+                raise QQError(
+                    f"attachment download failed: {exc2}") from exc2
+        else:
+            raise QQError(
+                f"attachment download failed: HTTP {exc.code}") from exc
+    except Exception as exc:  # noqa: BLE001 - report, don't crash
+        raise QQError(f"attachment download failed: {exc}") from exc
+    parent = os.path.dirname(dest_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".img.")
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as handle, resp:
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_IMAGE_BYTES:
+                    raise QQError(
+                        f"attachment exceeds {MAX_IMAGE_BYTES} bytes")
+                handle.write(chunk)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return {"size": size}
+
+
+class AttachmentDownloader:
+    """Downloads inbound attachments, fetching a QQ access token lazily.
+
+    The token is fetched once (get_access_token) and reused while it
+    is fresh (cached 1h, well inside the 7200s validity; downloads
+    for one message happen within seconds). A token failure falls
+    back to an unauthenticated attempt instead of failing the
+    download outright. Constructed once per daemon; the gateway loop
+    never blocks on a token refresh at connect time.
+    """
+
+    def __init__(self, app_id: str, secret: str):
+        self.app_id = app_id
+        self.secret = secret
+        self._token: str | None = None
+        self._token_at = 0.0
+
+    def _token_or_none(self) -> str | None:
+        now = time.time()
+        if self._token and now - self._token_at < 3600:
+            return self._token
+        try:
+            token, _expires = get_access_token(self.app_id, self.secret)
+            self._token, self._token_at = token, now
+        except QQError:
+            self._token = None
+        return self._token
+
+    def download(self, url: str, dest_path: str) -> dict:
+        return download_attachment(
+            url, dest_path, access_token=self._token_or_none())
+
+
+def collect_inbound_images(data: dict, *, downloader=None,
+                           image_dir: str | None = None,
+                           date_str: str | None = None) -> list:
+    """Parse `attachments` from a gateway dispatch `d` and download the
+    images (v1.0.5).
+
+    Each attachment becomes one dict::
+
+        {filename, content_type, size, width, height, url,
+         local_path, status, error}
+
+    status: downloaded | skipped (not_image / too_large /
+    too_many_images / no_downloader) | failed (no_url / download
+    error). Non-image attachments are recorded but not downloaded.
+    Files land in <image_dir>/YYYY-MM-DD/<external_id>-<n>-<name>.
+    Never raises: a download failure must never take down intake —
+    the message is still enqueued with its text and the image
+    metadata (the URL stays usable by hand). `downloader` is an
+    object with ``.download(url, dest_path)`` (see
+    AttachmentDownloader); None means "record only, do not fetch".
+    """
+    attachments = data.get("attachments") if isinstance(data, dict) else None
+    if not isinstance(attachments, list):
+        return []
+    root = image_dir or default_image_dir()
+    day = date_str or time.strftime("%Y-%m-%d", time.localtime())
+    message_id = str(data.get("id") or "unknown")
+    safe_id = re.sub(r"[^A-Za-z0-9_.\-]+", "_", message_id)
+    images = []
+    for index, raw in enumerate(attachments):
+        if not isinstance(raw, dict):
+            continue
+        filename = _sanitize_filename(
+            raw.get("filename"), f"attachment-{index}")
+        try:
+            declared_size = int(raw.get("size") or 0)
+        except (TypeError, ValueError):
+            declared_size = 0
+        entry = {
+            "filename": filename,
+            "content_type": (raw.get("content_type") or ""),
+            "size": declared_size,
+            "width": raw.get("width") or 0,
+            "height": raw.get("height") or 0,
+            "url": normalize_attachment_url(raw.get("url")),
+            "local_path": None,
+            "status": "skipped",
+            "error": "",
+        }
+        images.append(entry)
+        if index >= MAX_IMAGES_PER_MESSAGE:
+            entry["error"] = "too_many_images"
+            continue
+        if not _is_image_attachment(entry["content_type"], filename):
+            entry["error"] = "not_image"
+            continue
+        if declared_size > MAX_IMAGE_BYTES:
+            entry["error"] = "too_large"
+            continue
+        if entry["url"] is None:
+            entry["status"] = "failed"
+            entry["error"] = "no_url"
+            continue
+        if not _attachment_url_allowed(entry["url"]):
+            entry["status"] = "failed"
+            entry["error"] = "disallowed_host"
+            continue
+        if downloader is None:
+            entry["error"] = "no_downloader"
+            continue
+        dest = os.path.join(root, day, f"{safe_id}-{index}-{filename}")
+        try:
+            result = downloader.download(entry["url"], dest)
+            entry["local_path"] = dest
+            entry["size"] = result.get("size", entry["size"])
+            entry["status"] = "downloaded"
+        except Exception as exc:  # noqa: BLE001 - record, don't crash
+            entry["status"] = "failed"
+            entry["error"] = str(exc)[:200]
+    return images
+
+
+def _image_marker(images: list) -> str:
+    """Display text for a message whose body is empty but which carried
+    images, so the responder sees the picture arrived instead of blank
+    text: "[图片：a.jpg、b.png]" (undownloaded ones marked 未下载）.
+    Empty string when there are no images."""
+    if not images:
+        return ""
+    parts = []
+    for image in images:
+        name = image.get("filename") or "图片"
+        if image.get("status") != "downloaded":
+            name += "（未下载）"
+        parts.append(name)
+    return "[图片：" + "、".join(parts) + "]"
+
+
+def _attach_images(item: dict | None, images: list | None) -> None:
+    """Record inbound images on an enqueued item (mutates in place;
+    the item is the same object appended to state["queue"]). When the
+    message has no real text besides @ markers (an image-only
+    message), the "[图片：...]" marker is appended so the responder
+    sees the picture arrived instead of a bare @ marker — the @
+    marker itself is kept, it is the addressing evidence (v1.0.3)."""
+    if item is None or not images:
+        return
+    item["images"] = images
+    text = item.get("text") or ""
+    bare = re.sub(r"<@[^>]+>", "", text).strip()
+    if not bare:
+        marker = _image_marker(images)
+        item["text"] = (text.strip() + " " + marker).strip() if text.strip() \
+            else marker
 
 
 # --------------------------------------------------------------------------
@@ -459,12 +779,17 @@ def _ensure_adapter_state(state: dict) -> dict:
 
 
 def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
-                    mentioned_bot: bool = True) -> dict | None:
+                    mentioned_bot: bool = True,
+                    images: list | None = None) -> dict | None:
     """Enqueue one GROUP_AT_MESSAGE_CREATE dispatch payload (``d``).
 
     ``data`` fields (botpy GroupMessage): id, content, timestamp,
     group_openid, author.member_openid, mentions. The bot was @-mentioned,
     so this is addressed to it. Returns the new item or None on duplicate.
+    ``images`` (v1.0.5) is the list returned by
+    :func:`collect_inbound_images` for this dispatch; it is recorded
+    on the item, and an image-only message gets a "[图片：...]"
+    display text instead of blank text.
     """
     _ensure_adapter_state(state)
     group_openid = data.get("group_openid")
@@ -490,14 +815,36 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
         text=content, date=data.get("timestamp"),
         item_class=item_class, now=now,
     )
+    _attach_images(item, images)
     if item is not None and state.get("group_id") is None \
             and sender_id == state.get("owner_id"):
         state["group_id"] = group_openid
     return item
 
 
+def _mentions_bot(data: dict, bot_id: str | None) -> bool:
+    """True when the dispatch @-mentions the bot.
+
+    is_you needs no bot_id: the gateway marks the bot's own mention
+    with is_you=true regardless of whether we know our id yet.
+    Falls back to matching the mention id against bot_id, then to
+    scanning the content for the <@id> marker.
+    """
+    for entry in data.get("mentions") or []:
+        if isinstance(entry, dict) and entry.get("is_you") is True:
+            return True
+    if not bot_id:
+        return False
+    for entry in data.get("mentions") or []:
+        if isinstance(entry, dict) and str(entry.get("id")) == str(bot_id):
+            return True
+    content0 = data.get("content") or ""
+    return f"<@!{bot_id}>" in content0 or f"<@{bot_id}>" in content0
+
+
 def ingest_group_message(state: dict, data: dict, bot_id: str | None,
-                         *, now: float | None = None) -> dict | None:
+                         *, now: float | None = None,
+                         images: list | None = None) -> dict | None:
     """Enqueue one GROUP_MESSAGE_CREATE dispatch payload (``d``).
 
     With "get all group messages" enabled the gateway delivers every
@@ -515,33 +862,14 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     Returns the new item, or None.
     """
     _ensure_adapter_state(state)
-    mentioned = False
     # Debug: log the raw mention shape so the @ format can be verified
     # against a live group message (no credentials in a dispatch).
     print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
-          f"content={data.get('content')!r} bot_id={bot_id}", flush=True)
-    content0 = data.get("content") or ""
-    # is_you needs no bot_id: the gateway marks the bot's own mention
-    # with is_you=true regardless of whether we know our id yet.
-    for entry in data.get("mentions") or []:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("is_you") is True:
-            mentioned = True
-            break
-    if bot_id and not mentioned:
-        for entry in data.get("mentions") or []:
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("id")) == str(bot_id):
-                mentioned = True
-                break
-        if not mentioned:
-            if f"<@!{bot_id}>" in content0 or f"<@{bot_id}>" in content0:
-                mentioned = True
+          f"content={data.get('content')!r} bot_id={bot_id} "
+          f"attachments={len(data.get('attachments') or [])}", flush=True)
     # @-only (涛爸 2026-12-10 新规）: no @ means not for us, human or
     # bot, chatter or name mention. The bot stays silent unless called.
-    if not mentioned:
+    if not _mentions_bot(data, bot_id):
         return None
     # Strip a leading <@member_openid> marker ONLY when it is not the
     # bot's own mention. The bot's own @ is addressing evidence: if the
@@ -569,24 +897,28 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     data = dict(data)
     data["content"] = content
     # Same enqueue path as a group @-mention (same GroupMessage shape).
-    # mentioned_bot=False for plain group chatter (no @); it still gets
-    # enqueued now that the watch-only rule is lifted.
-    return ingest_group_at(state, data, now=now, mentioned_bot=mentioned)
+    # The @-only check above already passed, so this is addressed.
+    return ingest_group_at(state, data, now=now, mentioned_bot=True,
+                           images=images)
 
 
-def ingest_c2c(state: dict, data: dict, *, now: float | None = None) -> dict | None:
+def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
+               images: list | None = None) -> dict | None:
     """Enqueue one C2C_MESSAGE_CREATE dispatch payload (``d``).
 
     Only the adopted owner's DMs are served (same rule as Telegram).
     Returns the new item, or None for a duplicate or a non-owner sender.
     The sender's user_openid is logged (no credentials in a dispatch)
     so the owner can be adopted with --adopt after their first DM.
+    ``images`` (v1.0.5) is the list returned by
+    :func:`collect_inbound_images` for this dispatch.
     """
     _ensure_adapter_state(state)
     author = data.get("author") or {}
     sender_id = author.get("user_openid")
     print(f"[qq] c2c from user_openid={sender_id!r} "
-          f"content={data.get('content')!r} owner={state.get('owner_id')!r}",
+          f"content={data.get('content')!r} owner={state.get('owner_id')!r} "
+          f"attachments={len(data.get('attachments') or [])}",
           flush=True)
     owner_id = state.get("owner_id")
     if owner_id is None or sender_id != owner_id:
@@ -600,6 +932,7 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None) -> dict | N
         text=data.get("content") or "", date=data.get("timestamp"),
         item_class=queue_core.CLASS_REQUEST, now=now,
     )
+    _attach_images(item, images)
     return item
 
 
@@ -624,6 +957,10 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         "sender_name": item.get("sender_name", ""),
         "is_bot": item.get("is_bot", False),
         "text": item.get("text", ""),
+        # Inbound images (v1.0.5): metadata + local path per image
+        # (never the bytes). Empty for text-only items and for items
+        # queued before v1.0.5.
+        "images": item.get("images") or [],
     }
     if item.get("chat_type") == "group":
         context = [
@@ -1013,16 +1350,53 @@ def run_daemon(app_id: str, secret: str) -> int:
     # Bot's own user id, from READY; used to spot @-mentions inside
     # GROUP_MESSAGE_CREATE payloads.
     bot_id_holder: dict = {"id": None}
+    # One downloader for the daemon lifetime; the token is fetched
+    # lazily on the first image download, not at connect time.
+    downloader = AttachmentDownloader(app_id, secret)
+
+    def _should_collect_images(event_type: str, data: dict) -> bool:
+        """Gate for inbound image downloads: only fetch images for a
+        message that will actually be enqueued. Downloading for a
+        message the bridge is about to drop (no @, non-owner DM)
+        would store other people's pictures for nothing.
+        """
+        if event_type == EV_GROUP_AT:
+            return True
+        if event_type == EV_GROUP:
+            return _mentions_bot(data, bot_id_holder["id"])
+        if event_type == EV_C2C:
+            try:
+                state = store.load()
+            except Exception:
+                return False
+            owner_id = state.get("owner_id")
+            author = data.get("author") or {}
+            return bool(owner_id) and author.get("user_openid") == owner_id
+        return False
 
     def on_dispatch(event_type: str, data: dict) -> None:
+        # Inbound images (v1.0.5): download BEFORE the transaction.
+        # The store transaction holds an exclusive flock, so network
+        # I/O inside it would block every other bridge process; and
+        # a failed download must never take down intake. Images for
+        # a message that will be dropped are not fetched at all.
+        images = None
+        if event_type in (EV_GROUP_AT, EV_GROUP, EV_C2C) \
+                and _should_collect_images(event_type, data):
+            try:
+                images = collect_inbound_images(data, downloader=downloader)
+            except Exception as exc:  # noqa: BLE001 - never kill intake
+                print(f"[qq] image collect failed: {exc!r}", flush=True)
+                images = None
         with store.transaction() as state:
             _ensure_adapter_state(state)
             if event_type == EV_GROUP_AT:
-                item = ingest_group_at(state, data)
+                item = ingest_group_at(state, data, images=images)
             elif event_type == EV_GROUP:
-                item = ingest_group_message(state, data, bot_id_holder["id"])
+                item = ingest_group_message(state, data, bot_id_holder["id"],
+                                            images=images)
             elif event_type == EV_C2C:
-                item = ingest_c2c(state, data)
+                item = ingest_c2c(state, data, images=images)
             else:
                 item = None
             if item is not None:

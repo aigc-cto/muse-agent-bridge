@@ -93,6 +93,47 @@ still run `--replied` and `--done` as usual.
 Verified 2026-12-10: the orange Piccolo avatar PNG (1.2MB) was uploaded
 and sent to the owner's C2C as `msg_type 7`, message id returned ok.
 
+## Inbound images (v1.0.5)
+
+2026-12-11 涛爸派活（「你把 bug 修复一下，并且升级拉图片的」）：
+a group message that is only a picture used to arrive with empty
+text, so the responder literally could not see it.
+
+Receive side: the gateway delivers a picture message with an
+`attachments` list on the dispatch `d`
+(`[{content_type, filename, url, size, width, height, ...}]`; the
+`url` is host+path without a scheme, or a full https URL; group and
+C2C share the shape). The daemon downloads each image **before**
+the queue transaction (network I/O must never hold the store lock,
+and a failed download must never take down intake) to
+`~/.local/state/qq-bridge/images/YYYY-MM-DD/<external-id>-<n>-<name>`
+(0600, home-persisted, never `/tmp`), and records filename,
+content_type, size, width, height, URL, local path and status on the
+queued item (`images`, never the bytes). Downloads go through the
+egress proxy with `Authorization: QQBot <token>` (QQ's multimedia
+CDN requires it; a 401/403 retries once without the header). Only
+QQ/Tencent CDN hosts are allowed (SSRF guard); per-image cap is the
+3MB send cap, at most 5 images per message. Non-image attachments
+are recorded, not downloaded.
+
+Only messages that will actually be enqueued are fetched (an @-only
+or owner check first) — downloading pictures from messages the bridge
+is about to drop would store other people's images for nothing.
+
+The wake payload (`_payload_item`) and the responder's wait record
+both carry the item's `images` list. An image-only message gets a
+`[图片：a.jpg、b.png]` marker appended to its text (undownloaded
+ones marked 未下载）, so the responder knows a picture arrived
+instead of seeing blank text. The bot's own @ marker is kept in
+front of it — it is the addressing evidence (v1.0.3).
+
+Honest limit: carrying the file path is not visual understanding.
+Whether the resident responder can actually *see* the picture
+depends on the agent's vision capability; v1.0.5 guarantees the
+image is downloaded, saved at a known path, and named in the
+payload. Retention (how long downloaded images are kept) is still
+open — propose 7 days + a cleanup sweep, to confirm with 曦仔.
+
 ## What it receives
 
 - Group @-mentions (`GROUP_AT_MESSAGE_CREATE`): enqueued, classified
@@ -115,6 +156,11 @@ and sent to the owner's C2C as `msg_type 7`, message id returned ok.
   bot by definition, no @ possible or needed, and is always replied
   to. Because un-@ group chatter no longer enters the queue or
   occupies the responder, private replies get faster.
+- Images in a message (group or C2C) arrive as `attachments` and
+  are downloaded to `~/.local/state/qq-bridge/images/` and recorded
+  on the item (see "Inbound images (v1.0.5)" above); an image-only
+  message is enqueued with a `[图片：...]` text marker, never dropped
+  as blank text.
 - Full group messages (`GROUP_MESSAGE_CREATE`) are not delivered by
   botpy 1.2.1's intents and are not handled here; the gateway only sends
   @-mentions and C2C under the minimum intents (bits 0 and 25, value
@@ -175,6 +221,8 @@ for a later retry.
 - Queue: `$QQ_BRIDGE_STATE_PATH` or `$TELEGRAM_BRIDGE_STATE_PATH` or
   `bridge_core/state.json` (shared with Telegram by default).
 - Rate limits: `<state path>.qq-rate.json` (+ `.lock`).
+- Inbound images: `~/.local/state/qq-bridge/images/YYYY-MM-DD/`
+  (0600 files, 0700 dirs; overridable with `QQ_BRIDGE_IMAGE_DIR`).
 - Nothing credential-bearing is written to either file.
 
 ## Tests
