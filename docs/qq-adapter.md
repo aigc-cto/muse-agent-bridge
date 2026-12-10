@@ -1,0 +1,137 @@
+# QQ adapter (`bridge_core/qq.py`)
+
+Per-member local QQ adapter for the bridge. One bot per process, no central
+server. It feeds QQ group @-mentions and C2C private messages into the
+bridge's shared queue (`bridge_core/state.json`, same file as Telegram), so
+the same claim / reply / discipline flow applies, keyed by platform `qq`.
+
+## Why the transport is raw, not botpy
+
+The official botpy SDK's aiohttp WebSocket cannot traverse this VM's egress
+proxy: it fails with SSL `WRONG_VERSION_NUMBER` even with `trust_env`
+forced (verified 2026-12-10, recorded in MEMORY.md). The raw stack is
+verified working on the same bot: `urllib` for REST and `websocket-client`
+for the gateway WebSocket (Hello / READY / heartbeat ack all pass, bot
+小平安, AppID 1906664369). So this adapter uses that raw stack for
+transport, and follows the official botpy / OpenClaw QQ plugin patterns for
+message handling, intents and rate limits. botpy is **not** imported and is
+**not** required to run the adapter.
+
+## Setup (per member, on their own computer)
+
+1. The bot's AppID is the public identifier. Pass it per call with
+   `--app-id <appid>` or set `QQ_BRIDGE_APP_ID`.
+2. The AppSecret lives in a 0600 file, never in the repo, logs, or the
+   vault surrogate (the surrogate corrupts long secrets):
+   `~/.config/qq-bot/app-secret` (one line, no trailing newline needed).
+3. Run Python with the user site-packages on the path (websocket-client
+   is installed there):
+   `PYTHONPATH=/home/hatch/.local/lib/python3.12/site-packages`
+
+## Run
+
+```sh
+# Daemon: gateway intake + claim + wake payloads (stdout, one JSON line each).
+PYTHONPATH=/home/hatch/.local/lib/python3.12/site-packages \
+  python3 -m bridge_core.qq --app-id 1906664369
+
+# Verify only: connect, wait for READY + one heartbeat ack, print result, exit.
+# Sends nothing.
+PYTHONPATH=/home/hatch/.local/lib/python3.12/site-packages \
+  python3 -m bridge_core.qq --app-id 1906664369 --verify
+```
+
+The daemon prints `[qq] ...` status lines and, when a batch is claimed, one
+wake payload JSON line (same shape as the Telegram adapter's, plus
+`"platform": "qq"`). The launcher reads stdout lines and hands the payload
+to the agent turn.
+
+## Reply (operator / agent turn)
+
+Same discipline as Telegram: `--send-fenced` → `--replied` → `--done`,
+each once. The bot must be online (daemon running) for a send to be
+accepted by QQ.
+
+```sh
+echo "reply text" | python3 -m bridge_core.qq --app-id 1906664369 \
+  --send-fenced <external-id> <claim-token>
+python3 -m bridge_core.qq --app-id 1906664369 --replied <external-id> <claim-token>
+python3 -m bridge_core.qq --app-id 1906664369 --done <external-id> <claim-token> replied
+```
+
+`--send-fenced` returns `{"ok": true, "message_id": ...}` on success, or
+`{"ok": false, "stage": ...}` with stage `config` / `stale` /
+`rate_limited` / `unknown`. `unknown` means the send outcome is not
+established: the item stays in `sending` for operator reconciliation —
+never auto-retried. Only use `--send-failed` when QQ explicitly refused
+the send.
+
+Other operator commands (same semantics as Telegram's):
+`--sending`, `--release`, `--purge-expired`, `--adopt <owner QQ openid>`.
+
+## Images (rich media)
+
+QQ images are three steps: upload the file to get a `file_info`, then
+send `msg_type 7` carrying it. Single image cap is 3MB.
+
+```sh
+# Fenced image reply to a claimed item (caption from stdin, optional).
+echo "caption" | python3 -m bridge_core.qq --app-id 1906664369 \
+  --send-image <external-id> <claim-token> /path/to/image.png
+# Proactive image to a C2C user (1/day limit; caption from stdin).
+echo "caption" | python3 -m bridge_core.qq --app-id 1906664369 \
+  --send-c2c-image <user-openid> /path/to/image.png
+```
+
+Both return `{"ok": true, "message_id": ...}` on success, or
+`{"ok": false, "stage": ...}` with the same stage meanings as
+`--send-fenced`. `--send-image` follows the same fence discipline
+(rate-check → mark_sending → upload → send); `--send-c2c-image` is a
+one-shot proactive send (no queue item). After a fenced image send,
+still run `--replied` and `--done` as usual.
+
+Verified 2026-12-10: the orange Piccolo avatar PNG (1.2MB) was uploaded
+and sent to the owner's C2C as `msg_type 7`, message id returned ok.
+
+## What it receives
+
+- Group @-mentions (`GROUP_AT_MESSAGE_CREATE`): enqueued, classified
+  protection-first (bare greeting → conversation, everything else →
+  request). Only groups listed in `QQ_BRIDGE_GROUP_IDS` (comma-separated
+  `group_openid`s) are served when that variable is set; unset = all groups
+  the bot is in. Set it to the test group while verifying.
+- C2C private messages (`C2C_MESSAGE_CREATE`): only the adopted owner's
+  DMs are enqueued (`--adopt <owner user openid>`); other senders are
+  dropped. Owner DMs are always protected requests.
+- Full group messages (`GROUP_MESSAGE_CREATE`) are not delivered by
+  botpy 1.2.1's intents and are not handled here; the gateway only sends
+  @-mentions and C2C under the minimum intents (bits 0 and 25, value
+  33554433). Do not enable bits 26/27/4 unless the bot enables them —
+  the gateway rejects Identify with op 9.
+
+## Rate limits
+
+Per bot: passive group reply 5/min, proactive group 10/min, proactive
+C2C 1/day (passive C2C replies capped at 5/min defensively). The limiter
+is file-backed (`<state>.qq-rate.json`, shared by daemon and CLI). A
+refused send returns `stage: rate_limited` and leaves the item claimed
+for a later retry.
+
+## State files
+
+- Queue: `$QQ_BRIDGE_STATE_PATH` or `$TELEGRAM_BRIDGE_STATE_PATH` or
+  `bridge_core/state.json` (shared with Telegram by default).
+- Rate limits: `<state path>.qq-rate.json` (+ `.lock`).
+- Nothing credential-bearing is written to either file.
+
+## Tests
+
+Offline unit tests (no network, no credentials):
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+`tests/test_qq_adapter.py` covers intake mapping, classification, the
+rate limiter, payload shaping, and the gateway's op handling (Hello /
+READY / heartbeat / dispatch / invalid-session) with a fake socket.

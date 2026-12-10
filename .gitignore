@@ -23,3 +23,5 @@ node_modules/
 state.json
 state.json.good
 state.json.lock
+state.json.qq-rate.json
+state.json.qq-rate.json.lock

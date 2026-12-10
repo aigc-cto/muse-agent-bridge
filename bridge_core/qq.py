@@ -1,0 +1,1307 @@
+"""QQ adapter for the bridge (platform ``"qq"``).
+
+Transport (verified 2026-12-10, do not re-derive): the official botpy SDK's
+aiohttp WebSocket cannot traverse this VM's egress proxy (SSL
+WRONG_VERSION_NUMBER even with trust_env forced), so the gateway transport
+here is the verified raw stack: ``urllib`` for REST and ``websocket-client``
+for the gateway WebSocket. Message handling, intents and rate-limit logic
+follow the official botpy / OpenClaw QQ plugin patterns; only the transport
+is raw. botpy is NOT imported and is NOT required to run this adapter.
+
+Runtime shape (per-member local, one bot per process, no central server):
+  ``python3 -m bridge_core.qq``  (no args)
+    Runs the gateway daemon: connects with the bot's AppID + AppSecret,
+    receives group @-mentions and C2C private messages, enqueues them into
+    the bridge's shared state/queue, claims a batch when one is ready and
+    prints the wake payload JSON (one line) to stdout for the launcher to
+    pick up. Reconnects automatically (Resume first, then fresh Identify).
+  ``python3 -m bridge_core.qq --verify``
+    Connects, waits for READY, prints the handshake result and exits.
+    Does not send any message.
+  ``python3 -m bridge_core.qq --send-fenced <external id> <claim token>``
+    Reads the reply text from stdin and sends it via the QQ API, after
+    fencing the item (mark_sending) exactly like the Telegram adapter.
+    The bot must be online (daemon running) for the send to be accepted.
+  ``python3 -m bridge_core.qq --sending | --replied | --done | --release
+  | --send-failed | --purge-expired | --adopt <owner openid>``
+    Operator commands on the shared queue, same semantics as Telegram's.
+
+Credentials: AppID is passed per call (env ``QQ_BRIDGE_APP_ID`` or
+``--app-id``). AppSecret is read ONLY from ``~/.config/qq-bot/app-secret``
+(0600) at runtime. Never from the vault surrogate (proven to corrupt long
+secrets). Never written to code, docs, logs, or the repo.
+
+QQ identifiers: chat ids are ``group_openid`` (group) / ``user_openid``
+(C2C) strings, not numeric chat numbers. The queue item's ``external_id``
+is the QQ message id, which is also the ``msg_id`` used for a passive reply.
+
+Intents: only the minimum the bot has enabled, bits 0 and 25
+(``guilds`` + ``public_messages``, value 33554433). Subscribing to intents
+the bot has not enabled (bits 26, 27, 4) makes the gateway reject Identify
+with op 9 (invalid session). botpy 1.2.1 has no full-group-message event
+(``GROUP_MESSAGE_CREATE``); this adapter receives group @-mentions and
+C2C, which is what the gateway delivers under these intents.
+
+Rate limits (QQ, per bot): passive group reply 5/min, proactive group
+10/min, proactive C2C 1/day. Passive C2C replies are capped at 5/min as a
+defensive bound (the documented constraint is the 5-minute reply window).
+Sends are fenced first (mark_sending) and rate-checked before the API call;
+a refused send leaves the item claimed for a later retry, never lost.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+try:
+    import websocket  # websocket-client, installed with --user
+except ImportError:  # pragma: no cover - import path is environment-specific
+    websocket = None  # type: ignore[assignment]
+
+from . import queue as queue_core
+from .store import JsonStateStore
+
+PLATFORM = "qq"
+
+# --- QQ API endpoints (api.sgroup.qq.com; token endpoint is bots.qq.com) ---
+TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+GATEWAY_URLS = [
+    "https://api.sgroup.qq.com/gateway",
+    "https://api.bot.qq.com/gateway",
+]
+API_BASE = "https://api.sgroup.qq.com"
+ALLOWED_HOSTS = {"bots.qq.com", "api.sgroup.qq.com", "api.bot.qq.com"}
+
+SECRET_FILE = os.path.expanduser("~/.config/qq-bot/app-secret")
+
+# Intent bits the bot has enabled (minimum). Do not add 26/27/4 unless the
+# bot enables them, or the gateway rejects Identify with op 9.
+INTENTS = (1 << 0) | (1 << 25)  # 33554433
+
+# Gateway op codes (QQ Bot API, same as botpy's BotWebSocket).
+OP_DISPATCH = 0
+OP_HEARTBEAT = 1
+OP_IDENTIFY = 2
+OP_RESUME = 6
+OP_RECONNECT = 7
+OP_INVALID_SESSION = 9
+OP_HELLO = 10
+OP_HEARTBEAT_ACK = 11
+
+# Dispatch event types this adapter handles.
+EV_GROUP_AT = "GROUP_AT_MESSAGE_CREATE"
+EV_GROUP = "GROUP_MESSAGE_CREATE"
+EV_C2C = "C2C_MESSAGE_CREATE"
+
+# Rate limits: (max sends, window seconds) per (scope, kind).
+RATE_LIMITS = {
+    ("group", "passive"): (5, 60),
+    ("group", "proactive"): (10, 60),
+    ("c2c", "passive"): (5, 60),
+    ("c2c", "proactive"): (1, 86400),
+}
+
+DEFAULT_HEARTBEAT_INTERVAL = 45.0
+RECONNECT_BACKOFF_BASE = 2.0
+RECONNECT_BACKOFF_MAX = 60.0
+
+GREETING_WORDS = {
+    "hi", "hello", "hey", "你好", "您好", "在吗", "在么", "在", "早", "早上好",
+    "中午好", "下午好", "晚上好", "晚安", "谢谢", "感谢", "拜拜", "再见",
+    "辛苦了", "收到", "好的", "ok", "OK", "嗯", "嗯嗯", "哈哈", "😀",
+}
+
+
+class QQError(RuntimeError):
+    """A QQ-side or transport failure (never carries a credential)."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise RuntimeError("redirect refused, verify the endpoint")
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+def read_app_secret() -> str:
+    """Read the AppSecret from the 0600 file. Never from the vault."""
+    try:
+        with open(SECRET_FILE, "r", encoding="utf-8") as handle:
+            secret = handle.read().strip()
+    except OSError as exc:
+        raise QQError(f"cannot read secret file {SECRET_FILE}: {exc}") from exc
+    if not secret:
+        raise QQError(f"secret file {SECRET_FILE} is empty")
+    return secret
+
+
+def read_app_id(explicit: str | None = None) -> str:
+    """AppID from the CLI arg, else env QQ_BRIDGE_APP_ID."""
+    app_id = explicit or os.environ.get("QQ_BRIDGE_APP_ID") or ""
+    app_id = app_id.strip()
+    if not app_id:
+        raise QQError(
+            "no AppID: pass --app-id or set QQ_BRIDGE_APP_ID "
+            "(the bot's public AppID; the secret comes from the 0600 file)"
+        )
+    return app_id
+
+
+def state_path() -> str:
+    """Shared queue state. Same file as Telegram by default so the queue,
+    claim and discipline are one shared flow, keyed by platform."""
+    return (
+        os.environ.get("QQ_BRIDGE_STATE_PATH")
+        or os.environ.get("TELEGRAM_BRIDGE_STATE_PATH")
+        or os.path.join(os.path.dirname(__file__), "state.json")
+    )
+
+
+def rate_path() -> str:
+    """Rate-limit state file, kept next to the queue state file."""
+    return state_path() + ".qq-rate.json"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# --------------------------------------------------------------------------
+# REST (urllib — the verified transport; no aiohttp/botpy here)
+# --------------------------------------------------------------------------
+
+def _http_json(url: str, *, method: str = "GET", body: dict | None = None,
+               headers: dict | None = None, timeout: float = 30.0) -> dict:
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host.lower() not in ALLOWED_HOSTS:
+        raise QQError(f"refusing request to unexpected host {host!r}")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(
+            req, timeout=timeout
+        ) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise QQError(f"HTTP {exc.code} from {url}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise QQError(f"network failure for {url}: {exc}") from exc
+
+
+def get_access_token(app_id: str, secret: str) -> tuple[str, int]:
+    """Exchange AppID + AppSecret for an access token (7200s).
+
+    Returns (access_token, expires_in). The token is used as
+    ``Authorization: QQBot <access_token>``. Never logged.
+    """
+    result = _http_json(
+        TOKEN_URL, method="POST",
+        body={"appId": app_id, "clientSecret": secret},
+    )
+    token = result.get("access_token")
+    if not token:
+        raise QQError(f"token call failed: {json.dumps(result)[:300]}")
+    return token, int(result.get("expires_in") or 7200)
+
+
+def get_gateway_url(access_token: str) -> str:
+    """GET /gateway; returns the wss:// gateway URL."""
+    headers = {"Authorization": f"QQBot {access_token}"}
+    last_error: Exception | None = None
+    for url in GATEWAY_URLS:
+        try:
+            result = _http_json(url, headers=headers)
+            ws_url = result.get("url")
+            if ws_url:
+                return ws_url
+            last_error = QQError(f"gateway call returned no url: {result}")
+        except QQError as exc:
+            last_error = exc
+    raise QQError(f"gateway call failed: {last_error}")
+
+
+def _auth_headers(access_token: str) -> dict:
+    return {"Authorization": f"QQBot {access_token}"}
+
+
+def api_post(path: str, access_token: str, body: dict) -> dict:
+    """POST a JSON body to the QQ Bot API (api.sgroup.qq.com)."""
+    return _http_json(
+        API_BASE + path, method="POST", body=body,
+        headers=_auth_headers(access_token),
+    )
+
+
+def send_group_message(access_token: str, group_openid: str, content: str,
+                       msg_id: str | None = None, msg_seq: int = 1) -> dict:
+    """POST /v2/groups/{group_openid}/messages.
+
+    With ``msg_id`` this is a passive reply to that message (valid 5 min,
+    rate 5/min). Without it, a proactive group message (rate 10/min).
+    Returns the created message object (has ``id``). The bot must be
+    online (gateway connected) for the send to be accepted.
+    """
+    body: dict = {"msg_type": 0, "content": content, "msg_seq": msg_seq}
+    if msg_id:
+        body["msg_id"] = msg_id
+    return api_post(f"/v2/groups/{group_openid}/messages", access_token, body)
+
+
+def send_c2c_message(access_token: str, user_openid: str, content: str,
+                     msg_id: str | None = None, msg_seq: int = 1) -> dict:
+    """POST /v2/users/{openid}/messages. Same passive/proactive split as
+    group; proactive C2C is 1/day, so the CLI path is always a passive
+    reply (msg_id set)."""
+    body: dict = {"msg_type": 0, "content": content, "msg_seq": msg_seq}
+    if msg_id:
+        body["msg_id"] = msg_id
+    return api_post(f"/v2/users/{user_openid}/messages", access_token, body)
+
+
+# --------------------------------------------------------------------------
+# Rich media (images): upload first, then send msg_type 7 with file_info.
+# QQ caps a single image at 3MB; the upload endpoint takes base64.
+# --------------------------------------------------------------------------
+
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+
+# file_type for the /files upload endpoint: 1 image, 2 video, 3 voice,
+# 4 generic file.
+FILE_TYPE_IMAGE = 1
+
+
+def upload_file(access_token: str, target_openid: str, is_group: bool,
+                file_path: str, file_type: int = FILE_TYPE_IMAGE) -> str:
+    """Upload a local file, return its ``file_info`` string.
+
+    POST /v2/users/{openid}/files (C2C) or /v2/groups/{group_openid}/files
+    (group) with ``{"file_type": ..., "file_data": "<base64>",
+    "srv_send_msg": false}``. ``srv_send_msg`` false means "upload only,
+    do not send yet" — the caller sends msg_type 7 with the file_info.
+    Raises QQError on a missing/oversize file or a failed upload.
+    """
+    if not os.path.isfile(file_path):
+        raise QQError(f"image file not found: {file_path}")
+    size = os.path.getsize(file_path)
+    if size > MAX_IMAGE_BYTES:
+        raise QQError(
+            f"image too large: {size} bytes (QQ cap {MAX_IMAGE_BYTES})"
+        )
+    with open(file_path, "rb") as handle:
+        file_data = base64.b64encode(handle.read()).decode("ascii")
+    kind = "groups" if is_group else "users"
+    result = api_post(
+        f"/v2/{kind}/{target_openid}/files", access_token,
+        {"file_type": file_type, "file_data": file_data,
+         "srv_send_msg": False},
+    )
+    file_info = result.get("file_info")
+    if not file_info:
+        raise QQError(
+            f"upload returned no file_info: {json.dumps(result)[:300]}"
+        )
+    return file_info
+
+
+def send_group_image(access_token: str, group_openid: str, file_info: str,
+                     content: str | None = None,
+                     msg_id: str | None = None, msg_seq: int = 1) -> dict:
+    """POST /v2/groups/{group_openid}/messages with msg_type 7 (media).
+
+    ``content`` is an optional caption. With ``msg_id`` this is a passive
+    reply; without it, a proactive group message."""
+    body: dict = {
+        "msg_type": 7, "media": {"file_info": file_info},
+        "msg_seq": msg_seq,
+    }
+    if content:
+        body["content"] = content
+    if msg_id:
+        body["msg_id"] = msg_id
+    return api_post(f"/v2/groups/{group_openid}/messages", access_token, body)
+
+
+def send_c2c_image(access_token: str, user_openid: str, file_info: str,
+                   content: str | None = None,
+                   msg_id: str | None = None, msg_seq: int = 1) -> dict:
+    """POST /v2/users/{openid}/messages with msg_type 7 (media).
+
+    Same passive/proactive split as the text path; the CLI path is always
+    a passive reply (msg_id set)."""
+    body: dict = {
+        "msg_type": 7, "media": {"file_info": file_info},
+        "msg_seq": msg_seq,
+    }
+    if content:
+        body["content"] = content
+    if msg_id:
+        body["msg_id"] = msg_id
+    return api_post(f"/v2/users/{user_openid}/messages", access_token, body)
+
+
+# --------------------------------------------------------------------------
+# Rate limiting (file-backed, shared by daemon and CLI sends)
+# --------------------------------------------------------------------------
+
+class RateLimiter:
+    """Sliding-window rate limiter persisted to a JSON file next to the
+    queue state, so the daemon and the send CLI share one budget.
+
+    ``allow(scope, kind)`` returns True and records the send, or False
+    when the window is full (the caller must NOT send and must leave the
+    item claimed for a later retry). The file holds per-key timestamp
+    lists, pruned on every check. A lock file serialises read-modify-write
+    across processes.
+    """
+
+    def __init__(self, path: str | None = None):
+        self.path = path or rate_path()
+        self.lock_path = self.path + ".lock"
+
+    @contextlib.contextmanager
+    def _locked(self):
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, data: dict) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, self.path)
+
+    def allow(self, scope: str, kind: str, *, now: float | None = None) -> bool:
+        limit = RATE_LIMITS.get((scope, kind))
+        if limit is None:
+            return True
+        max_sends, window = limit
+        now = time.time() if now is None else now
+        key = f"{scope}:{kind}"
+        with self._locked():
+            data = self._load()
+            stamps = [t for t in data.get(key, []) if now - t < window]
+            if len(stamps) >= max_sends:
+                return False
+            stamps.append(now)
+            data[key] = stamps
+            self._save(data)
+            return True
+
+
+# --------------------------------------------------------------------------
+# Intake classification (mirrors the Telegram adapter's protection logic)
+# --------------------------------------------------------------------------
+
+def classify_message(*, text: str, is_owner: bool, is_group: bool,
+                     mentioned_bot: bool) -> str:
+    """Return ``queue_core.CLASS_CONVERSATION`` or ``CLASS_REQUEST``.
+
+    Protection-first, same as Telegram: a bare standalone greeting is the
+    only thing that may expire; everything else (owner, a question, a
+    command, an @ of anyone, a correction/cancel marker, an in-flight
+    context) is a protected request that never silently expires.
+    """
+    if is_owner:
+        return queue_core.CLASS_REQUEST
+    stripped = (text or "").strip()
+    if not stripped:
+        return queue_core.CLASS_REQUEST
+    if stripped in GREETING_WORDS:
+        return queue_core.CLASS_CONVERSATION
+    return queue_core.CLASS_REQUEST
+
+
+def _group_allowlists() -> set[str]:
+    raw = os.environ.get("QQ_BRIDGE_GROUP_IDS", "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _ensure_adapter_state(state: dict) -> dict:
+    """QQ adapter keys on the shared state. ``owner_id`` is the owner's QQ
+    user openid (adopted with --adopt, idempotent, same guard as Telegram:
+    an established owner cannot be silently replaced). ``group_id`` is the
+    primary group openid, adopted from the first group the owner speaks in.
+    """
+    state.setdefault("owner_id", None)
+    state.setdefault("group_id", None)
+    return state
+
+
+def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
+                    mentioned_bot: bool = True) -> dict | None:
+    """Enqueue one GROUP_AT_MESSAGE_CREATE dispatch payload (``d``).
+
+    ``data`` fields (botpy GroupMessage): id, content, timestamp,
+    group_openid, author.member_openid, mentions. The bot was @-mentioned,
+    so this is addressed to it. Returns the new item or None on duplicate.
+    """
+    _ensure_adapter_state(state)
+    group_openid = data.get("group_openid")
+    allowlist = _group_allowlists()
+    if allowlist and group_openid not in allowlist:
+        return None
+    message_id = data.get("id")
+    author = data.get("author") or {}
+    sender_id = author.get("member_openid")
+    content = data.get("content") or ""
+    # QQ group @-mentions arrive with the bot's @ stripped by some clients
+    # and present in others; the text is used as delivered.
+    item_class = classify_message(
+        text=content, is_owner=(sender_id == state.get("owner_id")),
+        is_group=True, mentioned_bot=mentioned_bot,
+    )
+    item = queue_core.enqueue(
+        state, platform=PLATFORM, external_id=message_id,
+        chat_id=group_openid, chat_type="group",
+        sender_id=sender_id,
+        sender_name=author.get("username"),
+        is_bot=bool(author.get("bot")),
+        text=content, date=data.get("timestamp"),
+        item_class=item_class, now=now,
+    )
+    if item is not None and state.get("group_id") is None \
+            and sender_id == state.get("owner_id"):
+        state["group_id"] = group_openid
+    return item
+
+
+def ingest_group_message(state: dict, data: dict, bot_id: str | None,
+                         *, now: float | None = None) -> dict | None:
+    """Enqueue one GROUP_MESSAGE_CREATE dispatch payload (``d``).
+
+    With "get all group messages" enabled the gateway delivers every
+    group message (including @-mentions) as GROUP_MESSAGE_CREATE, not
+    GROUP_AT_MESSAGE_CREATE. The watch-only rule for non-@ messages was
+    lifted by 涛爸 2026-12-10: every human group message is now
+    enqueued and answered, @ or not (requiring @ every time is bad UX).
+    Addressing is detected by @ (is_you) or by the bot's name
+    ("小平安") in the text. Bot senders are stricter: bot-to-bot is
+    always @, so a message from another bot without @ is dropped.
+    ``mentions`` carries the @-mentioned users; the bot's own entry has
+    is_you=true (its id here is the group member_openid, NOT the READY
+    user id). Falls back to scanning the content for the <@!id> marker.
+    Returns the new item, or None.
+    """
+    _ensure_adapter_state(state)
+    mentioned = False
+    # Debug: log the raw mention shape so the @ format can be verified
+    # against a live group message (no credentials in a dispatch).
+    print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
+          f"content={data.get('content')!r} bot_id={bot_id}", flush=True)
+    content0 = data.get("content") or ""
+    if bot_id:
+        for entry in data.get("mentions") or []:
+            if not isinstance(entry, dict):
+                continue
+            # The gateway marks the bot's own mention with is_you=true;
+            # its id here is the group member_openid, NOT the READY
+            # user id, so the id alone does not identify the bot.
+            if entry.get("is_you") is True:
+                mentioned = True
+                break
+            if str(entry.get("id")) == str(bot_id):
+                mentioned = True
+                break
+        if not mentioned:
+            if f"<@!{bot_id}>" in content0 or f"<@{bot_id}>" in content0:
+                mentioned = True
+    # Human senders: no @ needed. A message that names the bot
+    # ("小平安") counts as talking to it. Bot senders must @ every
+    # time (bot-to-bot is always @); a bot message without @ is not
+    # for us and is dropped.
+    author = data.get("author") or {}
+    if not mentioned and "小平安" in content0:
+        mentioned = True
+    if author.get("bot") and not mentioned:
+        return None
+    # Strip the leading <@member_openid> marker so the queued text is
+    # just what the user typed.
+    content = data.get("content") or ""
+    import re as _re
+    content = _re.sub(r"^<@[^>]+>\s*", "", content)
+    data = dict(data)
+    data["content"] = content
+    # Same enqueue path as a group @-mention (same GroupMessage shape).
+    # mentioned_bot=False for plain group chatter (no @); it still gets
+    # enqueued now that the watch-only rule is lifted.
+    return ingest_group_at(state, data, now=now, mentioned_bot=mentioned)
+
+
+def ingest_c2c(state: dict, data: dict, *, now: float | None = None) -> dict | None:
+    """Enqueue one C2C_MESSAGE_CREATE dispatch payload (``d``).
+
+    Only the adopted owner's DMs are served (same rule as Telegram).
+    Returns the new item, or None for a duplicate or a non-owner sender.
+    The sender's user_openid is logged (no credentials in a dispatch)
+    so the owner can be adopted with --adopt after their first DM.
+    """
+    _ensure_adapter_state(state)
+    author = data.get("author") or {}
+    sender_id = author.get("user_openid")
+    print(f"[qq] c2c from user_openid={sender_id!r} "
+          f"content={data.get('content')!r} owner={state.get('owner_id')!r}",
+          flush=True)
+    owner_id = state.get("owner_id")
+    if owner_id is None or sender_id != owner_id:
+        return None
+    item = queue_core.enqueue(
+        state, platform=PLATFORM, external_id=data.get("id"),
+        chat_id=sender_id, chat_type="private",
+        sender_id=sender_id,
+        sender_name=author.get("username"),
+        is_bot=bool(author.get("bot")),
+        text=data.get("content") or "", date=data.get("timestamp"),
+        item_class=queue_core.CLASS_REQUEST, now=now,
+    )
+    return item
+
+
+def _expired_external_ids(state: dict) -> set:
+    expired = set()
+    for item in state.get("queue", []):
+        if item.get("platform") == PLATFORM and item.get("status") == "expired":
+            expired.add(str(item.get("external_id")))
+    return expired
+
+
+def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
+    view = {
+        "update_id": item["external_id"],
+        "chat_id": item["chat_id"],
+        "chat_type": item["chat_type"],
+        "sender_name": item["sender_name"],
+        "is_bot": item["is_bot"],
+        "text": item["text"],
+    }
+    if item["chat_type"] == "group":
+        context = [
+            entry
+            for entry in state.get("group_buffer", [])
+            if str(entry.get("external_id")) not in expired_ids
+            and (
+                entry.get("chat_id") == item["chat_id"]
+                or (
+                    entry.get("chat_id") is None
+                    and item["chat_id"] == state.get("group_id")
+                )
+            )
+        ]
+        view["context"] = context
+    return view
+
+
+def build_payload(state: dict, batch: dict) -> dict:
+    """Shape a claimed QQ batch into the wake payload (same shape as the
+    Telegram adapter's, platform qq). Raises on a foreign item."""
+    for item in batch["items"]:
+        if item["platform"] != PLATFORM:
+            raise ValueError(
+                f"refusing to shape a {item['platform']!r} item "
+                "into a QQ payload"
+            )
+    expired_ids = _expired_external_ids(state)
+    items = [_payload_item(state, item, expired_ids) for item in batch["items"]]
+    payload = {
+        "platform": PLATFORM,
+        "claim_token": batch["claim_token"],
+        "count": len(items),
+        "items": items,
+    }
+    payload.update(items[0])
+    return payload
+
+
+# --------------------------------------------------------------------------
+# Gateway client (websocket-client transport; botpy/OpenClaw protocol)
+# --------------------------------------------------------------------------
+
+class QQGateway:
+    """A QQ Bot gateway connection over websocket-client.
+
+    Protocol (mirrors botpy's gateway.py / connection.py and the OpenClaw
+    QQ plugin; transport is websocket-client, which honours the egress
+    proxy from the environment — aiohttp does not here):
+      Hello (op 10) -> Identify (op 2, token + intents) -> READY (op 0)
+      Heartbeat (op 1, d = last seq) every heartbeat_interval; ack op 11.
+      Dispatch (op 0): GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE etc.
+      Reconnect (op 7) / Invalid session (op 9): Resume (op 6) first,
+      then a fresh Identify when the session is invalid.
+
+    ``on_dispatch(event_type, data)`` is called for each dispatch event
+    the adapter cares about. ``on_ready(user)`` is called on READY.
+    ``run()`` blocks and reconnects until :meth:`stop` is called.
+    """
+
+    def __init__(self, app_id: str, secret: str, *,
+                 on_dispatch=None, on_ready=None,
+                 verify_mode: bool = False):
+        if websocket is None:
+            raise QQError(
+                "websocket-client is not importable; run with "
+                "PYTHONPATH=/home/hatch/.local/lib/python3.12/site-packages"
+            )
+        self.app_id = app_id
+        self.secret = secret
+        self.on_dispatch = on_dispatch
+        self.on_ready = on_ready
+        self.verify_mode = verify_mode
+        self.access_token: str | None = None
+        self.gateway_url: str | None = None
+        self.session_id: str | None = None
+        self.last_seq: int | None = None
+        self.heartbeat_interval = DEFAULT_HEARTBEAT_INTERVAL
+        self.ready_user: dict | None = None
+        self.heartbeat_acked = False
+        self._ws = None
+        self._stop = False
+        self._ready = False
+        self._verify_hb_sent = False
+        self._log_prefix = "[qq]"
+
+    def log(self, msg: str) -> None:
+        print(f"{self._log_prefix} {msg}", flush=True)
+
+    def stop(self) -> None:
+        self._stop = True
+        ws = self._ws
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.close()
+
+    # -- connection setup -------------------------------------------------
+
+    def _refresh_token(self) -> None:
+        self.access_token, _expires = get_access_token(self.app_id, self.secret)
+
+    def _fetch_gateway(self) -> None:
+        assert self.access_token is not None
+        self.gateway_url = get_gateway_url(self.access_token)
+
+    def _connect(self) -> None:
+        assert self.gateway_url is not None
+        self.log(f"connecting to gateway")
+        self._ws = websocket.create_connection(self.gateway_url, timeout=15)
+        raw = self._ws.recv()
+        hello = json.loads(raw)
+        if hello.get("op") != OP_HELLO:
+            raise QQError(f"expected Hello (op 10), got: {raw[:200]}")
+        interval_ms = hello.get("d", {}).get("heartbeat_interval")
+        if interval_ms:
+            self.heartbeat_interval = interval_ms / 1000.0
+        self.log(f"hello ok, heartbeat interval {self.heartbeat_interval}s")
+
+    def _identify(self) -> None:
+        assert self._ws is not None and self.access_token is not None
+        payload = {
+            "op": OP_IDENTIFY,
+            "d": {
+                "token": f"QQBot {self.access_token}",
+                "intents": INTENTS,
+                "shard": [0, 1],
+                "properties": {
+                    "$os": "linux",
+                    "$browser": "qq-bridge",
+                    "$device": "qq-bridge",
+                },
+            },
+        }
+        self._ws.send(json.dumps(payload))
+        self.log(f"identify sent (intents {INTENTS})")
+
+    def _resume(self) -> None:
+        assert self._ws is not None and self.access_token is not None
+        payload = {
+            "op": OP_RESUME,
+            "d": {
+                "token": f"QQBot {self.access_token}",
+                "session_id": self.session_id,
+                "seq": self.last_seq,
+            },
+        }
+        self._ws.send(json.dumps(payload))
+        self.log("resume sent")
+
+    def _heartbeat(self) -> None:
+        if self._ws is None:
+            return
+        self._ws.send(json.dumps({"op": OP_HEARTBEAT, "d": self.last_seq}))
+
+    # -- message handling ---------------------------------------------------
+
+    def _handle(self, msg: dict) -> str:
+        """Handle one gateway frame. Returns 'reconnect' or 'invalid'
+        when the caller should drop this connection, else 'ok'."""
+        op = msg.get("op")
+        if op == OP_DISPATCH:
+            seq = msg.get("s")
+            if seq is not None:
+                self.last_seq = seq
+            event_type = msg.get("t")
+            data = msg.get("d") or {}
+            if event_type == "READY":
+                self.session_id = data.get("session_id")
+                self.ready_user = data.get("user") or {}
+                self._ready = True
+                self.log(
+                    f"READY user={self.ready_user.get('username')} "
+                    f"id={self.ready_user.get('id')}"
+                )
+                if self.on_ready:
+                    self.on_ready(self.ready_user)
+            elif event_type == "RESUMED":
+                self._ready = True
+                self.log("resumed")
+            elif event_type in (EV_GROUP_AT, EV_GROUP, EV_C2C):
+                if self.on_dispatch:
+                    self.on_dispatch(event_type, data)
+            else:
+                self.log(f"dispatch {event_type} (ignored)")
+            return "ok"
+        if op == OP_HEARTBEAT:
+            # Server heartbeat: answer with one of ours.
+            self._heartbeat()
+            return "ok"
+        if op == OP_HEARTBEAT_ACK:
+            self.heartbeat_acked = True
+            return "ok"
+        if op == OP_RECONNECT:
+            self.log("gateway asked to reconnect (op 7)")
+            return "reconnect"
+        if op == OP_INVALID_SESSION:
+            self.log("invalid session (op 9)")
+            return "invalid"
+        if op == OP_HELLO:
+            interval_ms = msg.get("d", {}).get("heartbeat_interval")
+            if interval_ms:
+                self.heartbeat_interval = interval_ms / 1000.0
+            return "ok"
+        self.log(f"unhandled op {op}")
+        return "ok"
+
+    # -- main loop ----------------------------------------------------------
+
+    def _run_once(self) -> None:
+        """One connection session: connect, handshake, then the event
+        loop until the socket closes or a reconnect is requested."""
+        self._refresh_token()
+        self._fetch_gateway()
+        self._connect()
+        resumed = self.session_id is not None and self.last_seq is not None
+        if resumed:
+            self._resume()
+        else:
+            self._identify()
+        next_heartbeat = time.time() + self.heartbeat_interval
+        while not self._stop:
+            timeout = max(0.1, next_heartbeat - time.time())
+            assert self._ws is not None
+            self._ws.settimeout(timeout)
+            try:
+                raw = self._ws.recv()
+            except websocket.WebSocketTimeoutException:
+                raw = None
+            except (websocket.WebSocketConnectionClosedException,
+                    ConnectionError, OSError):
+                self.log("gateway socket closed")
+                return
+            if raw is not None:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    self.log("ignoring non-JSON frame")
+                    continue
+                verdict = self._handle(msg)
+                if verdict == "reconnect":
+                    return
+                if verdict == "invalid":
+                    # Resume failed: drop the session, next connect
+                    # does a fresh Identify.
+                    if resumed:
+                        self.session_id = None
+                        self.last_seq = None
+                    return
+                # Verify mode: send a heartbeat promptly after READY
+                # (rather than waiting out the full ~41s interval) so
+                # the ack arrives well before the verify timeout.
+                if self.verify_mode and self._ready \
+                        and not self._verify_hb_sent:
+                    self._heartbeat()
+                    self._verify_hb_sent = True
+                    next_heartbeat = time.time() + self.heartbeat_interval
+                if self.verify_mode and self._ready and self.heartbeat_acked:
+                    self.log("verify: READY + heartbeat ack received")
+                    self.stop()
+                    return
+            if time.time() >= next_heartbeat:
+                self._heartbeat()
+                next_heartbeat = time.time() + self.heartbeat_interval
+
+    def run(self) -> None:
+        """Block and keep the gateway connected, reconnecting on drops."""
+        backoff = RECONNECT_BACKOFF_BASE
+        while not self._stop:
+            try:
+                self._run_once()
+            except QQError as exc:
+                self.log(f"gateway error: {exc}")
+            except Exception as exc:  # keep the daemon alive on surprises
+                self.log(f"gateway unexpected error: {exc!r}")
+            finally:
+                ws, self._ws = self._ws, None
+                if ws is not None:
+                    with contextlib.suppress(Exception):
+                        ws.close()
+            if self._stop:
+                break
+            self.log(f"reconnecting in {backoff:.0f}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX)
+            # A clean run resets the backoff.
+            if self._ready:
+                backoff = RECONNECT_BACKOFF_BASE
+
+
+# --------------------------------------------------------------------------
+# Daemon (intake + claim + wake payload)
+# --------------------------------------------------------------------------
+
+def _claim_and_payload(store: JsonStateStore) -> dict | None:
+    batch_size = _env_int("QQ_BRIDGE_BATCH_SIZE", queue_core.DEFAULT_BATCH_SIZE)
+    stale_ttl = float(_env_int("QQ_BRIDGE_STALE_TTL", int(queue_core.DEFAULT_STALE_TTL)))
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        batch = queue_core.claim_batch(
+            state, platform=PLATFORM, batch_size=batch_size,
+            stale_ttl=stale_ttl,
+            group_pending_ttl=queue_core.DEFAULT_GROUP_PENDING_TTL,
+            private_pending_ttl=None,
+        )
+        if batch is None:
+            return None
+        return build_payload(state, batch)
+
+
+def run_daemon(app_id: str, secret: str) -> int:
+    """Run the gateway daemon: ingest, claim, print wake payloads."""
+    store = JsonStateStore(state_path())
+    # Bot's own user id, from READY; used to spot @-mentions inside
+    # GROUP_MESSAGE_CREATE payloads.
+    bot_id_holder: dict = {"id": None}
+
+    def on_dispatch(event_type: str, data: dict) -> None:
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            if event_type == EV_GROUP_AT:
+                item = ingest_group_at(state, data)
+            elif event_type == EV_GROUP:
+                item = ingest_group_message(state, data, bot_id_holder["id"])
+            elif event_type == EV_C2C:
+                item = ingest_c2c(state, data)
+            else:
+                item = None
+            if item is not None:
+                print(
+                    f"[qq] ingested {event_type} "
+                    f"external_id={item['external_id']} "
+                    f"chat_id={item['chat_id']}",
+                    flush=True,
+                )
+        payload = _claim_and_payload(store)
+        if payload is not None:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+    def on_ready(user: dict) -> None:
+        # The gateway already logs the READY line; record the bot's own
+        # user id so GROUP_MESSAGE_CREATE @-mentions can be spotted.
+        bot_id_holder["id"] = user.get("id")
+
+    gateway = QQGateway(app_id, secret, on_dispatch=on_dispatch, on_ready=on_ready)
+    gateway.log(f"daemon starting (app_id {app_id}, platform qq)")
+    try:
+        gateway.run()
+    except KeyboardInterrupt:
+        gateway.log("stopped")
+    return 0
+
+
+def verify(app_id: str, secret: str, timeout: float = 30.0) -> int:
+    """Connect, wait for READY + one heartbeat ack, print the result and
+    exit. Does not send any message."""
+    gateway = QQGateway(app_id, secret, verify_mode=True)
+    import threading
+
+    timer = threading.Timer(timeout, gateway.stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        gateway.run()
+    finally:
+        timer.cancel()
+    result = {
+        "hello": gateway.heartbeat_interval > 0,
+        "ready": gateway._ready,
+        "heartbeat_ack": gateway.heartbeat_acked,
+        "ready_user": None,
+    }
+    if gateway.ready_user:
+        result["ready_user"] = {
+            "id": gateway.ready_user.get("id"),
+            "username": gateway.ready_user.get("username"),
+            "bot": gateway.ready_user.get("bot"),
+        }
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if (gateway._ready and gateway.heartbeat_acked) else 1
+
+
+# --------------------------------------------------------------------------
+# Send path (fenced, like Telegram's --send-fenced)
+# --------------------------------------------------------------------------
+
+def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
+                text: str, app_id: str, secret: str,
+                limiter: RateLimiter | None = None) -> dict:
+    """Fenced send for one claimed QQ item.
+
+    Order (mirrors Telegram): rate-check first (a refusal leaves the item
+    claimed for retry), then mark_sending (the fence), then the QQ API
+    call. Returns ``{"ok": True, "message_id": ...}`` or
+    ``{"ok": False, "stage": ...}`` where stage is one of
+    ``config`` / ``stale`` / ``rate_limited`` / ``unknown``.
+    ``unknown`` means the send outcome is not established: the item stays
+    in ``sending`` for operator reconciliation — never auto-retried.
+    """
+    if not text:
+        return {"ok": False, "stage": "input"}
+    limiter = limiter or RateLimiter()
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        item = queue_core.find_item(state, PLATFORM, external_id)
+        if item is None:
+            return {"ok": False, "stage": "stale"}
+        chat_type = item.get("chat_type")
+        chat_id = item.get("chat_id")
+        if chat_type not in ("group", "private") or not chat_id:
+            return {"ok": False, "stage": "config"}
+        scope = "group" if chat_type == "group" else "c2c"
+        # Passive reply (msg_id = the incoming message id). Always the
+        # case on this path: we only ever reply to a queued item.
+        kind = "passive"
+        if not limiter.allow(scope, kind):
+            return {"ok": False, "stage": "rate_limited"}
+        if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
+            return {"ok": False, "stage": "stale"}
+    # Fence is in. The send itself is outside the transaction (network).
+    try:
+        access_token, _expires = get_access_token(app_id, secret)
+        if scope == "group":
+            result = send_group_message(
+                access_token, chat_id, text, msg_id=external_id, msg_seq=1
+            )
+        else:
+            result = send_c2c_message(
+                access_token, chat_id, text, msg_id=external_id, msg_seq=1
+            )
+    except QQError as exc:
+        print(f"[qq] send failed (unknown outcome): {exc}", file=sys.stderr)
+        return {"ok": False, "stage": "unknown"}
+    message_id = result.get("id")
+    if not message_id:
+        print(
+            f"[qq] send returned no message id (unknown outcome): "
+            f"{json.dumps(result)[:300]}",
+            file=sys.stderr,
+        )
+        return {"ok": False, "stage": "unknown"}
+    return {"ok": True, "message_id": message_id}
+
+
+def send_image_fenced(store: JsonStateStore, external_id: str,
+                      claim_token: str, image_path: str,
+                      caption: str | None, app_id: str, secret: str,
+                      limiter: RateLimiter | None = None) -> dict:
+    """Fenced image send for one claimed QQ item.
+
+    Same order as send_fenced (rate-check, then mark_sending fence, then
+    the QQ API calls), but the send is two steps: upload the file to get
+    ``file_info``, then send msg_type 7 with it. The caption (stdin,
+    optional) goes as the message ``content``. Returns
+    ``{"ok": True, "message_id": ...}`` or ``{"ok": False, "stage": ...}``
+    with the same stage meanings as send_fenced. A failed upload before
+    any message is sent leaves the outcome unknown (item stays sending).
+    """
+    if not image_path or not os.path.isfile(image_path):
+        return {"ok": False, "stage": "input"}
+    if os.path.getsize(image_path) > MAX_IMAGE_BYTES:
+        return {"ok": False, "stage": "input"}
+    limiter = limiter or RateLimiter()
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        item = queue_core.find_item(state, PLATFORM, external_id)
+        if item is None:
+            return {"ok": False, "stage": "stale"}
+        chat_type = item.get("chat_type")
+        chat_id = item.get("chat_id")
+        if chat_type not in ("group", "private") or not chat_id:
+            return {"ok": False, "stage": "config"}
+        scope = "group" if chat_type == "group" else "c2c"
+        kind = "passive"
+        if not limiter.allow(scope, kind):
+            return {"ok": False, "stage": "rate_limited"}
+        if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
+            return {"ok": False, "stage": "stale"}
+    # Fence is in. Upload + send are outside the transaction (network).
+    try:
+        access_token, _expires = get_access_token(app_id, secret)
+        file_info = upload_file(
+            access_token, chat_id, scope == "group", image_path,
+        )
+        if scope == "group":
+            result = send_group_image(
+                access_token, chat_id, file_info, content=caption or None,
+                msg_id=external_id, msg_seq=1,
+            )
+        else:
+            result = send_c2c_image(
+                access_token, chat_id, file_info, content=caption or None,
+                msg_id=external_id, msg_seq=1,
+            )
+    except QQError as exc:
+        print(f"[qq] image send failed (unknown outcome): {exc}",
+              file=sys.stderr)
+        return {"ok": False, "stage": "unknown"}
+    message_id = result.get("id")
+    if not message_id:
+        print(
+            f"[qq] image send returned no message id (unknown outcome): "
+            f"{json.dumps(result)[:300]}",
+            file=sys.stderr,
+        )
+        return {"ok": False, "stage": "unknown"}
+    return {"ok": True, "message_id": message_id}
+
+
+# --------------------------------------------------------------------------
+# CLI (operator commands mirror the Telegram adapter's)
+# --------------------------------------------------------------------------
+
+def _print_json(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="QQ adapter for the bridge (platform qq)."
+    )
+    parser.add_argument("--app-id", default=None,
+                        help="Bot AppID (or QQ_BRIDGE_APP_ID).")
+    parser.add_argument("--verify", action="store_true",
+                        help="Connect, wait for READY, print result, exit.")
+    parser.add_argument("--send-fenced", nargs=2, metavar=("EXTERNAL_ID", "TOKEN"),
+                        help="Send stdin text as a fenced reply to a claimed item.")
+    parser.add_argument("--send-image", nargs=3,
+                        metavar=("EXTERNAL_ID", "TOKEN", "IMAGE_PATH"),
+                        help="Send an image file as a fenced reply to a claimed item; "
+                        "optional caption read from stdin.")
+    parser.add_argument("--send-c2c-image", nargs=2,
+                        metavar=("USER_OPENID", "IMAGE_PATH"),
+                        help="Send an image file proactively to a C2C user "
+                        "(1/day limit); optional caption read from stdin.")
+    parser.add_argument("--sending", nargs=2, metavar=("EXTERNAL_ID", "TOKEN"),
+                        help="Mark a claimed item sending (fence only).")
+    parser.add_argument("--replied", nargs=3,
+                        metavar=("EXTERNAL_ID", "MESSAGE_ID", "TOKEN"),
+                        help="Record that the reply went out.")
+    parser.add_argument("--done", nargs="+", metavar="EXTERNAL_ID TOKEN [REASON] [EVIDENCE]",
+                        help="Close a claimed/sending item.")
+    parser.add_argument("--release", nargs=2, metavar=("EXTERNAL_ID", "TOKEN"),
+                        help="Release a claimed item back to pending.")
+    parser.add_argument("--send-failed", nargs=2, metavar=("EXTERNAL_ID", "TOKEN"),
+                        help="Mark a sending item failed (platform explicitly refused).")
+    parser.add_argument("--purge-expired", action="store_true",
+                        help="Expire stale pending conversation items.")
+    parser.add_argument("--adopt", metavar="OWNER_OPENID",
+                        help="Bind the owner QQ user openid once.")
+    args = parser.parse_args(argv)
+
+    try:
+        app_id = read_app_id(args.app_id)
+        secret = read_app_secret()
+    except QQError as exc:
+        _print_json({"ok": False, "stage": "config", "error": str(exc)})
+        return 1
+
+    store = JsonStateStore(state_path())
+
+    if args.verify:
+        return verify(app_id, secret)
+
+    if args.send_fenced:
+        external_id, claim_token = args.send_fenced
+        text = sys.stdin.read()
+        result = send_fenced(store, external_id, claim_token, text, app_id, secret)
+        _print_json(result)
+        return 0 if result.get("ok") else 1
+
+    if args.send_image:
+        external_id, claim_token, image_path = args.send_image
+        caption = sys.stdin.read().strip() or None
+        result = send_image_fenced(
+            store, external_id, claim_token, image_path, caption,
+            app_id, secret,
+        )
+        _print_json(result)
+        return 0 if result.get("ok") else 1
+
+    if args.send_c2c_image:
+        user_openid, image_path = args.send_c2c_image
+        caption = sys.stdin.read().strip() or None
+        if not os.path.isfile(image_path) or \
+                os.path.getsize(image_path) > MAX_IMAGE_BYTES:
+            _print_json({"ok": False, "stage": "input"})
+            return 1
+        limiter = RateLimiter()
+        if not limiter.allow("c2c", "proactive"):
+            _print_json({"ok": False, "stage": "rate_limited"})
+            return 1
+        try:
+            access_token, _expires = get_access_token(app_id, secret)
+            file_info = upload_file(
+                access_token, user_openid, False, image_path)
+            result = send_c2c_image(
+                access_token, user_openid, file_info,
+                content=caption or None)
+        except QQError as exc:
+            print(f"[qq] proactive image send failed: {exc}",
+                  file=sys.stderr)
+            _print_json({"ok": False, "stage": "unknown"})
+            return 1
+        message_id = result.get("id")
+        if not message_id:
+            print(
+                f"[qq] proactive image send returned no id: "
+                f"{json.dumps(result)[:300]}",
+                file=sys.stderr,
+            )
+            _print_json({"ok": False, "stage": "unknown"})
+            return 1
+        _print_json({"ok": True, "message_id": message_id})
+        return 0
+
+    if args.sending:
+        external_id, claim_token = args.sending
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            ok = queue_core.mark_sending(state, PLATFORM, external_id, claim_token)
+        _print_json({"ok": ok})
+        return 0 if ok else 1
+
+    if args.replied:
+        external_id, message_id, claim_token = args.replied
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            ok = queue_core.mark_replied(
+                state, PLATFORM, external_id, message_id, claim_token
+            )
+        _print_json({"ok": ok})
+        return 0 if ok else 1
+
+    if args.done:
+        if len(args.done) < 2:
+            _print_json({"ok": False, "error": "need EXTERNAL_ID TOKEN"})
+            return 1
+        external_id, claim_token = args.done[0], args.done[1]
+        reason = args.done[2] if len(args.done) > 2 else "done"
+        evidence = args.done[3] if len(args.done) > 3 else ""
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            ok = queue_core.mark_done(
+                state, PLATFORM, external_id, claim_token,
+                reason=reason, evidence=evidence,
+            )
+        _print_json({"ok": ok})
+        return 0 if ok else 1
+
+    if args.release:
+        external_id, claim_token = args.release
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            ok = queue_core.release(state, PLATFORM, external_id, claim_token)
+        _print_json({"ok": ok})
+        return 0 if ok else 1
+
+    if args.send_failed:
+        external_id, claim_token = args.send_failed
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            ok = queue_core.mark_send_failed(
+                state, PLATFORM, external_id, claim_token
+            )
+        _print_json({"ok": ok})
+        return 0 if ok else 1
+
+    if args.purge_expired:
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            expired = queue_core.expire_stale_pending(
+                state, platform=PLATFORM,
+                group_ttl=queue_core.DEFAULT_GROUP_PENDING_TTL,
+                private_ttl=None,
+            )
+        _print_json({
+            "ok": True,
+            "expired": len(expired),
+            "external_ids": [item["external_id"] for item in expired],
+        })
+        return 0
+
+    if args.adopt:
+        requested = args.adopt.strip()
+        if not requested:
+            _print_json({"ok": False, "error": "invalid-owner-id"})
+            return 1
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            existing = state.get("owner_id")
+            if existing is not None and existing != requested:
+                _print_json({"ok": False, "error": "owner-already-adopted"})
+                return 1
+            state["owner_id"] = requested
+        _print_json({"ok": True, "owner_id": requested})
+        return 0
+
+    # No operator command: run the gateway daemon.
+    return run_daemon(app_id, secret)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
