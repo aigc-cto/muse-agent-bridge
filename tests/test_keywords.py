@@ -444,24 +444,24 @@ class TestReplyReferenceLabel(KeywordCase):
             body = post.call_args[0][2]
             self.assertEqual(
                 body["markdown"]["content"],
-                f"<@!{OTHER}> 回你上一条「云桥为什么慢？」：正在查")
+                f"<@!{OTHER}> ⟦回你上一条「云桥为什么慢？」⟧：正在查")
             saved = queue_core.find_item(store.load(), "qq", "M2")
             self.assertEqual(
                 saved["reply_text"],
-                "回你上一条「云桥为什么慢？」：正在查")
+                "⟦回你上一条「云桥为什么慢？」⟧：正在查")
 
     def test_existing_label_not_duplicated(self):
         item = {"text": "云桥为什么慢？"}
         self.assertEqual(
             qq_adapter._labelled_reply_text(
                 item, "回你上一条「云桥为什么慢？」：正在查"),
-            "回你上一条「云桥为什么慢？」：正在查")
+            "⟦回你上一条「云桥为什么慢？」⟧：正在查")
 
     def test_label_not_nested_when_quoting_labelled_reply(self):
         item = {"text": "@涛哥-空空 回你上一条「早上好」：涛爸早上好，我在。"}
         out = qq_adapter._labelled_reply_text(item, "我在")
         self.assertEqual(out.count("回你上一条"), 1)
-        self.assertEqual(out, "回你上一条「涛爸早上好，我在。」：我在")
+        self.assertEqual(out, "⟦回你上一条「涛爸早上好，我在。」⟧：我在")
 
     def test_label_not_nested_multilayer(self):
         item = {"text": "回你上一条「回你上一条「早上好」：涛爸早上好」：收到"}
@@ -472,7 +472,30 @@ class TestReplyReferenceLabel(KeywordCase):
         item = {"text": "早上好"}
         out = qq_adapter._labelled_reply_text(
             item, "回你上一条「回你上一条「早上好」：x」：收到")
-        self.assertEqual(out, "回你上一条「早上好」：收到")
+        self.assertEqual(out, "⟦回你上一条「早上好」⟧：收到")
+
+    def test_marker_label_not_repeated_when_quoted(self):
+        item = {"text": "@涛哥-空空 ⟦回你上一条「早上好」⟧：涛爸早上好，我在。"}
+        out = qq_adapter._labelled_reply_text(item, "我在")
+        self.assertEqual(out.count("⟦"), 1)
+        self.assertEqual(out, "⟦回你上一条「涛爸早上好，我在。」⟧：我在")
+
+    def test_marker_quote_chain_three_layers_single_label(self):
+        a = qq_adapter._labelled_reply_text(
+            {"text": "早上好", "sender_name": "涛哥-空空"}, "涛爸早上好，我在。")
+        b = qq_adapter._labelled_reply_text(
+            {"text": f"@涛哥-空空 {a}", "sender_name": "小月亮"}, "收到")
+        c = qq_adapter._labelled_reply_text(
+            {"text": b, "sender_name": "小倔牛"}, "好的")
+        for out in (a, b, c):
+            self.assertEqual(out.count("⟦"), 1)
+            self.assertEqual(out.count("回你上一条"), 1)
+        self.assertEqual(c, "⟦回你上一条「收到」⟧：好的")
+
+    def test_marker_segment_mid_text_stripped_from_snippet(self):
+        item = {"text": "看看 ⟦回你上一条「旧」⟧ 这个"}
+        out = qq_adapter._labelled_reply_text(item, "好")
+        self.assertEqual(out, "⟦回你上一条「看看 这个」⟧：好")
 
 
 class TestKeywordCommands(KeywordCase):

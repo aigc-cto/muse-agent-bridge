@@ -168,7 +168,7 @@ class TestSendFencedChineseReply(unittest.TestCase):
         self.assertEqual(body["msg_type"], 2)
         self.assertEqual(
             body["markdown"]["content"],
-            "<@!MEMBER1> 回你上一条「小平安，那么快就更新好了？」："
+            "<@!MEMBER1> ⟦回你上一条「小平安，那么快就更新好了？」⟧："
             "是的，刚更新完")
         self.assertNotIn("content", body)
 
