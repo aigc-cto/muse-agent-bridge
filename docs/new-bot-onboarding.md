@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.12**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.13**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Fly.io），各自 AppSecret 分开存。
 
@@ -99,7 +99,7 @@ git checkout main
 git pull --ff-only fork main
 ```
 
-查版本（现网最新是 **1.0.12**）：
+查版本（现网最新是 **1.0.13**）：
 
 ```sh
 cat VERSION
@@ -107,7 +107,7 @@ git log --oneline -3
 git tag | tail -3
 ```
 
-`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.12` / `v1.0.12`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.13` / `v1.0.13`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
 
 工作区必须干净（本地改动没提交会挡住自动更新）：
 
@@ -230,9 +230,9 @@ cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq
 
 **v1.0.10 起手打 @ 和选择 @ 等同（2026-12-11 涛爸定）：**手打「@小平安 这个先放着」、句末裸「@小平安」、全角「＠小平安」、「@ 小平安」都按 @ 判定，一定回，不再要求名字后面跟标点/疑问词/任务词；@ 别人、第三人称提及（「小平安还没回」）照样不回。名字匹配认的是 `QQ_BRIDGE_BOT_NAMES` 里你自己的名字，手打 @ 同理。
 
-**v1.0.12 起借鉴 MuseConnect 四项（2026-12-11 涛爸批准）：**① 网关入站加 500 条 LRU 去重（event/message 任一重复即丢弃，与 state 队列去重叠加）；② 入站先归一化为 `InboundMessage`（`bridge_core/inbound.py`，含完整 mentioned 判定，为扩飞书/钉钉留边界，queue item 字段兼容）；③ 斜杠命令 `/status`、`/push here`、`/push off`、`/push status` 网关层直接处理、不进 agent 唤醒队列——群里须 @（选择/手打等同）、私聊直达，`/status` 与 `/push status` 谁都可查，订阅变更只限涛爸与曦仔（曦仔 openid 经 `QQ_BRIDGE_ADMIN_IDS` 配置，逗号分隔，openid 按 bot app 作用域各配各的），订阅表存 state 旁 0600 文件，`--push-subscribed` 向订阅会话主动发送；④ 附件下载重定向逐跳复验 QQ/腾讯 CDN 白名单，非 identity 的 Content-Encoding 与超限 Content-Length 直接拒绝。寻址、bot 间 mesh、claim/fence 纪律全部不变。
+**v1.0.13 起借鉴 MuseConnect 四项（2026-12-11 涛爸批准）：**① 网关入站加 500 条 LRU 去重（event/message 任一重复即丢弃，与 state 队列去重叠加）；② 入站先归一化为 `InboundMessage`（`bridge_core/inbound.py`，含完整 mentioned 判定，为扩飞书/钉钉留边界，queue item 字段兼容）；③ 斜杠命令 `/status`、`/push here`、`/push off`、`/push status` 网关层直接处理、不进 agent 唤醒队列——群里须 @（选择/手打等同）、私聊直达，`/status` 与 `/push status` 谁都可查，订阅变更只限涛爸与曦仔（曦仔 openid 经 `QQ_BRIDGE_ADMIN_IDS` 配置，逗号分隔，openid 按 bot app 作用域各配各的），订阅表存 state 旁 0600 文件，`--push-subscribed` 向订阅会话主动发送；④ 附件下载重定向逐跳复验 QQ/腾讯 CDN 白名单，非 identity 的 Content-Encoding 与超限 Content-Length 直接拒绝。寻址、bot 间 mesh、claim/fence 纪律全部不变。
 
-**v1.0.12 起延迟修复（2026-12-11 涛爸批准，目标对齐本地 v1.0.9 速度）：**① 常驻回复员（qq-wait-item cloud mode）为唯一 claimer，poll hook 只做 watchdog 不抢 claim；② claimed 租约 1800s→120s 超时释放回 pending，sending 隔离 600s→60s（unknown 绝不自动重发，只释放 lane 报曦仔对账）；③ wait 循环 claim/mesh 并行、轮询 1s→0.2s、HTTP keep-alive 复用隧道连接；④ QQ access token 按 expires_in 缓存（提前 300s 刷新）；⑤ claim 后先发占位「收到，正在处理…」，正文走 reply-cycle，占位失败不阻塞；⑥ 名字粘连匹配（「小平安我继续测试」认 name 寻址，「小平安要去开会」陈述句不回）；⑦ 入站记录原始字段名，引用字段（message_reference 等）若有则捕获进 payload 的 quote。
+**v1.0.13 起延迟修复（2026-12-11 涛爸批准，目标对齐本地 v1.0.9 速度）：**① 常驻回复员（qq-wait-item cloud mode）为唯一 claimer，poll hook 只做 watchdog 不抢 claim；② claimed 租约 1800s→120s 超时释放回 pending，sending 隔离 600s→60s（unknown 绝不自动重发，只释放 lane 报曦仔对账）；③ wait 循环 claim/mesh 并行、轮询 1s→0.2s、HTTP keep-alive 复用隧道连接；④ QQ access token 按 expires_in 缓存（提前 300s 刷新）；⑤ claim 后先发占位「收到，正在处理…」，正文走 reply-cycle，占位失败不阻塞；⑥ 名字粘连匹配（「小平安我继续测试」认 name 寻址，「小平安要去开会」陈述句不回）；⑦ 入站记录原始字段名，引用字段（message_reference 等）若有则捕获进 payload 的 quote。
 
 装上去：
 
@@ -317,7 +317,7 @@ python3 -m bridge_core.update --apply
 >
 > **还没做的三件（缺一件都接不上）：**① 终端接线——hook 与常驻回复员仍走本地 `state.json`，还没改调云 API；② 部署——Fly 评估结论是能跑（须 `auto_stop_machines = "off"`，一台 shared-cpu-1x 1GB 跑 12 个进程，secret 走 `fly secrets`），但 Fly 环境细节等曦仔给，部署未定；③ 云仓库还没建，v2.0.0 的 tag 已打、没推远程。
 >
-> 在这三件落定之前，**新 bot 仍按第 4 节在本地跑 v1.0.12 daemon + 第 5.3 节的本地终端，不要等云桥。** 本节在终端接线与部署完成后补具体接入命令（API 地址、鉴权 token 怎么领、本地终端怎么切到云 API）。
+> 在这三件落定之前，**新 bot 仍按第 4 节在本地跑 v1.0.13 daemon + 第 5.3 节的本地终端，不要等云桥。** 本节在终端接线与部署完成后补具体接入命令（API 地址、鉴权 token 怎么领、本地终端怎么切到云 API）。
 
 ### 5.3 本地终端（现网在用的，先配好）
 
@@ -404,9 +404,9 @@ QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或
 跑完第 4、6 节后，逐项打勾。全打勾才算接入完成。
 
 ```sh
-# 1. 版本是最新的吗？（现网 1.0.12）
+# 1. 版本是最新的吗？（现网 1.0.13）
 cd ~/workspace/muse-agent-bridge && cat VERSION
-# 期望：1.0.12
+# 期望：1.0.13
 curl -s https://raw.githubusercontent.com/aigc-cto/muse-agent-bridge/main/VERSION
 # 期望：和本地一致。不一致就跑 python3 -m bridge_core.update --apply
 
@@ -416,7 +416,7 @@ git status --short
 
 # 3. 最近 3 个 commit 是什么？
 git log --oneline -3
-# 期望：第一行是 v1.0.12 的发布 commit 或更新
+# 期望：第一行是 v1.0.13 的发布 commit 或更新
 
 # 4. AppSecret 文件在吗？权限对吗？
 ls -l ~/.config/qq-bot/app-secret

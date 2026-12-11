@@ -2006,6 +2006,61 @@ def _expired_external_ids(state: dict) -> set:
     return expired
 
 
+
+_REFERENTIAL_CUES = (
+    "这个", "那个", "这条", "那条", "上面", "引用", "刚才", "你说的",
+    "你回复", "回我哪", "哪一个", "哪个", "这句", "那句",
+)
+
+
+def _infer_quote(state: dict, item: dict) -> dict | None:
+    """Quote for the agent payload (涛爸 2026-12-11 引用解读规则）.
+
+    API-captured quote wins (source="api"). When the QQ dispatch
+    carried no reference field, infer from the recent window of
+    the same chat: prefer the bot's own most recent reply text
+    (recorded as reply_text at send time), then the most recent
+    item the bot replied to, then the most recent message.
+    Inferred quotes are labelled source="inferred" — the agent
+    must say which message it understood the quote to be when
+    unsure, never pretend it read the quote directly. A quote
+    never triggers a wake by itself; addressing is unchanged.
+    """
+    quote = item.get("quote")
+    if isinstance(quote, dict) and (quote.get("content")
+                                    or quote.get("message_id")):
+        return {**quote, "source": "api"}
+    chat_id = item.get("chat_id")
+    received = item.get("received_at") or 0
+    recent = [
+        it for it in (state.get("queue") or [])
+        if isinstance(it, dict)
+        and it.get("chat_id") == chat_id
+        and it.get("external_id") != item.get("external_id")
+        and (it.get("received_at") or 0) <= received
+    ]
+    if not recent:
+        return None
+    text = item.get("text") or ""
+    referential = any(cue in text for cue in _REFERENTIAL_CUES)
+    for it in reversed(recent):
+        if it.get("reply_text"):
+            return {"source": "inferred", "basis": "bot-last-reply",
+                    "content": it["reply_text"],
+                    "in_reply_to": it.get("text") or "",
+                    "referential": referential}
+    for it in reversed(recent):
+        if it.get("replied_at"):
+            return {"source": "inferred", "basis": "bot-last-replied-item",
+                    "content": it.get("text") or "",
+                    "sender_name": it.get("sender_name") or "",
+                    "referential": referential}
+    last = recent[-1]
+    return {"source": "inferred", "basis": "last-message",
+            "content": last.get("text") or "",
+            "sender_name": last.get("sender_name") or "",
+            "referential": referential}
+
 def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
     # Defensive field access: a queue item missing a field must not
     # throw and poison the whole batch (2026-12-10 曦仔: 认领停摆时
@@ -2034,7 +2089,7 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         # Quoted-message capture (None/absent when the QQ
         # dispatch carried no reference field) + raw
         # dispatch field names for shape audit.
-        "quote": item.get("quote"),
+        "quote": _infer_quote(state, item),
         "raw_field_names": item.get("raw_field_names") or [],
     }
     if item.get("chat_type") == "group":
@@ -2968,6 +3023,7 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             return {"ok": False, "stage": "rate_limited"}
         if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
             return {"ok": False, "stage": "stale"}
+        item["reply_text"] = text
         # Who asked, for the auto-@ below: the sender's group
         # member_openid (group items only; C2C has nobody to @).
         sender_id = item.get("sender_id")

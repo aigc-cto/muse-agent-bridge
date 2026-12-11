@@ -120,5 +120,32 @@ class TestClaimPlaceholder(unittest.TestCase):
         self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
 
 
+class TestInferQuote(unittest.TestCase):
+    def _state(self):
+        return {"queue": [
+            {"external_id": "M1", "chat_id": "G", "received_at": 1,
+             "text": "我继续测试", "sender_name": "涛哥-空空",
+             "replied_at": 2, "reply_text": "收到，继续测试。"},
+            {"external_id": "M2", "chat_id": "G", "received_at": 3,
+             "text": "你这个回复时回我哪一个？", "sender_name": "涛哥-空空"},
+        ]}
+
+    def test_inferred_from_bot_last_reply(self):
+        state = self._state()
+        q = qq_adapter._infer_quote(state, state["queue"][1])
+        self.assertEqual(q["source"], "inferred")
+        self.assertEqual(q["content"], "收到，继续测试。")
+        self.assertTrue(q["referential"])
+
+    def test_api_quote_wins(self):
+        state = self._state()
+        item = dict(state["queue"][1],
+                    quote={"field": "message_reference",
+                           "message_id": "M1", "content": "我继续测试"})
+        q = qq_adapter._infer_quote(state, item)
+        self.assertEqual(q["source"], "api")
+        self.assertEqual(q["content"], "我继续测试")
+
+
 if __name__ == "__main__":
     unittest.main()
