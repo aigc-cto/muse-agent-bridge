@@ -579,6 +579,33 @@ class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+# Regional mirrors of QQ's NT multimedia CDN. Verified 2026-12-11
+# with a real group image (32,146B PNG): the bare host
+# multimedia.nt.qq.com.cn blackholes requests from this VM's egress
+# (TLS completes through the proxy, then 0 bytes for 90s+), while the
+# same signed path on hk./gz. mirrors downloads in ~1.3-1.8s. The
+# rkey signature is host-agnostic, so swapping only the host is safe.
+MULTIMEDIA_CDN_HOST = "multimedia.nt.qq.com.cn"
+MULTIMEDIA_CDN_MIRRORS = ("hk.multimedia.nt.qq.com.cn",
+                          "gz.multimedia.nt.qq.com.cn")
+
+
+def _attachment_url_candidates(url: str) -> list:
+    """Download URLs to try, in order. For the NT multimedia CDN the
+    regional mirrors come first (the bare host blackholes overseas
+    egress — see above) and the original URL last; every other host
+    is tried as-is only. All candidates stay on allowlisted hosts."""
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").lower() != MULTIMEDIA_CDN_HOST:
+        return [url]
+    candidates = [
+        urllib.parse.urlunparse(parsed._replace(netloc=host))
+        for host in MULTIMEDIA_CDN_MIRRORS
+    ]
+    candidates.append(url)
+    return candidates
+
+
 def download_attachment(url: str, dest_path: str,
                         access_token: str | None = None,
                         timeout: float = 30.0) -> dict:
@@ -587,10 +614,12 @@ def download_attachment(url: str, dest_path: str,
     QQ's multimedia CDN (multimedia.nt.qq.com.cn) requires the bot's
     access token (``Authorization: QQBot <token>``); other QQ CDNs
     serve without it, so a 401/403 with the header retries once
-    without it. Reads in chunks and aborts past MAX_IMAGE_BYTES so a
-    lying Content-Length cannot blow up memory. Returns
-    ``{"size": n}``. Raises QQError on refusal/failure. Never logs
-    the token.
+    without it. Multimedia URLs are tried on regional mirrors first
+    (``_attachment_url_candidates``); each attempt is capped at 12s
+    so a blackholed host cannot stall intake for the full timeout.
+    Reads in chunks and aborts past MAX_IMAGE_BYTES so a lying
+    Content-Length cannot blow up memory. Returns ``{"size": n}``.
+    Raises QQError on refusal/failure. Never logs the token.
     """
     if not _attachment_url_allowed(url):
         raise QQError(
@@ -601,23 +630,33 @@ def download_attachment(url: str, dest_path: str,
     headers = {}
     if access_token:
         headers["Authorization"] = f"QQBot {access_token}"
-    try:
-        resp = opener.open(
-            urllib.request.Request(url, headers=headers), timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        if access_token and exc.code in (401, 403):
-            # Retry once without the auth header (public CDN URL).
-            try:
-                resp = opener.open(
-                    urllib.request.Request(url), timeout=timeout)
-            except Exception as exc2:  # noqa: BLE001 - report, don't crash
-                raise QQError(
-                    f"attachment download failed: {exc2}") from exc2
-        else:
-            raise QQError(
-                f"attachment download failed: HTTP {exc.code}") from exc
-    except Exception as exc:  # noqa: BLE001 - report, don't crash
-        raise QQError(f"attachment download failed: {exc}") from exc
+    attempt_timeout = min(timeout, 12.0)
+    resp = None
+    last_error: Exception | None = None
+    for candidate in _attachment_url_candidates(url):
+        try:
+            resp = opener.open(
+                urllib.request.Request(candidate, headers=headers),
+                timeout=attempt_timeout)
+            break
+        except urllib.error.HTTPError as exc:
+            if access_token and exc.code in (401, 403):
+                # Retry once without the auth header (public CDN URL).
+                try:
+                    resp = opener.open(
+                        urllib.request.Request(candidate),
+                        timeout=attempt_timeout)
+                    break
+                except Exception as exc2:  # noqa: BLE001
+                    last_error = exc2
+            else:
+                last_error = QQError(
+                    f"attachment download failed: HTTP {exc.code}")
+        except Exception as exc:  # noqa: BLE001 - try next candidate
+            last_error = exc
+    if resp is None:
+        raise QQError(
+            f"attachment download failed: {last_error}") from last_error
     parent = os.path.dirname(dest_path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".img.")

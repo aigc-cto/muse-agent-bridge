@@ -138,7 +138,13 @@ and a failed download must never take down intake) to
 content_type, size, width, height, URL, local path and status on the
 queued item (`images`, never the bytes). Downloads go through the
 egress proxy with `Authorization: QQBot <token>` (QQ's multimedia
-CDN requires it; a 401/403 retries once without the header). Only
+CDN requires it; a 401/403 retries once without the header).
+Verified 2026-12-11 with a real group image: the bare CDN host
+`multimedia.nt.qq.com.cn` blackholes overseas egress (0 bytes,
+90s+), so multimedia URLs are fetched from the regional mirrors
+`hk.multimedia.nt.qq.com.cn` then `gz.multimedia.nt.qq.com.cn`
+(same signed path, ~1.3-1.8s) before falling back to the original
+host; each attempt is capped at 12s. Only
 QQ/Tencent CDN hosts are allowed (SSRF guard); per-image cap is the
 3MB send cap, at most 5 images per message. Non-image attachments
 are recorded, not downloaded.

@@ -442,6 +442,37 @@ class TestDownloadAttachment(unittest.TestCase):
         self.assertEqual(len(opener.requests), 2)
         self.assertIsNone(opener.requests[1].get_header("Authorization"))
 
+    def test_multimedia_candidates_mirrors_first(self):
+        # 2026-12-11 real image: bare host blackholes overseas
+        # egress, hk./gz. mirrors serve the same signed path.
+        candidates = qq_adapter._attachment_url_candidates(
+            "https://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y")
+        self.assertEqual(candidates, [
+            "https://hk.multimedia.nt.qq.com.cn/download?fileid=x&rkey=y",
+            "https://gz.multimedia.nt.qq.com.cn/download?fileid=x&rkey=y",
+            "https://multimedia.nt.qq.com.cn/download?fileid=x&rkey=y",
+        ])
+        self.assertEqual(
+            qq_adapter._attachment_url_candidates(
+                "https://qpic.cn/pic.jpg"),
+            ["https://qpic.cn/pic.jpg"])
+
+    def test_multimedia_falls_back_to_next_mirror_on_timeout(self):
+        opener = _FakeOpener(
+            payload=b"img",
+            fail_first_with=urllib.error.URLError("timed out"))
+        dest = self._dest()
+        with mock.patch("urllib.request.build_opener",
+                        return_value=opener):
+            result = qq_adapter.download_attachment(
+                "https://multimedia.nt.qq.com.cn/download?fileid=x",
+                dest)
+        self.assertEqual(result, {"size": 3})
+        self.assertEqual(
+            [req.full_url for req in opener.requests],
+            ["https://hk.multimedia.nt.qq.com.cn/download?fileid=x",
+             "https://gz.multimedia.nt.qq.com.cn/download?fileid=x"])
+
     def test_size_cap_aborts_and_leaves_no_file(self):
         opener = _FakeOpener(payload=b"0123456789X")
         dest = self._dest()
