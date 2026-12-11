@@ -219,7 +219,7 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(item["done_reason"], "context-only")
         self.assertIsNone(item["replied_at"])
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": False, "context": False, "addressed": False})
+                         {"at": False, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": False})
 
     def test_group_message_without_bot_id_is_you_enqueues(self):
         # is_you needs no bot_id: the gateway marks the bot's own
@@ -244,7 +244,7 @@ class TestIngest(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": True, "context": False, "addressed": True})
+                         {"at": False, "name": True, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_human_mention_of_someone_else_is_context_only(self):
         # A human message that @-mentions someone else (and not the
@@ -263,7 +263,7 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(item["status"], "done")
         self.assertEqual(item["done_reason"], "context-only")
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": False, "context": False, "addressed": False})
+                         {"at": False, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": False})
 
     def test_bot_sender_without_at_is_context_only(self):
         # Bot-to-bot is always @: a message from another bot that does

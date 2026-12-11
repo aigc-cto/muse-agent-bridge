@@ -83,6 +83,7 @@ except ImportError:  # pragma: no cover - import path is environment-specific
 from . import queue as queue_core
 from . import checkpoint as checkpoint_mod
 from . import inbound as inbound_mod
+from . import keywords as keywords_mod
 from .store import JsonStateStore
 
 PLATFORM = "qq"
@@ -1069,10 +1070,14 @@ def _queue_status_counts(state: dict) -> dict:
 def bridge_status_text(state: dict, *, ready: bool = False,
                        subscribed: bool | None = None) -> str:
     counts = _queue_status_counts(state)
+    keyword_counts = keywords_mod.keyword_summary(
+        state, bot_names=bot_names(), prune=True)
     lines = [
         f"桥状态：版本 {local_version()}，网关 {'READY' if ready else '未确认 READY'}",
         "队列：pending {pending}，claimed {claimed}，"
         "sending {sending}，quarantined {quarantined}".format(**counts),
+        "关键词：永驻 {permanent_count}，临时 {temp_count}"
+        "（/keywords 查看剩余时长）".format(**keyword_counts),
     ]
     if subscribed is not None:
         lines.append(
@@ -1095,6 +1100,9 @@ def slash_command_reply(store, inbound, command: str, *,
             if command == inbound_mod.COMMAND_STATUS:
                 return bridge_status_text(
                     state, ready=ready, subscribed=subscribed)
+            if command == inbound_mod.COMMAND_KEYWORDS:
+                return keywords_mod.keyword_status_text(
+                    state, bot_names=bot_names())
             if command == inbound_mod.COMMAND_PUSH_STATUS:
                 return (
                     "主动推送：当前会话已订阅。" if subscribed
@@ -1119,7 +1127,7 @@ def slash_command_reply(store, inbound, command: str, *,
                     "主动推送已取消当前会话订阅。" if removed
                     else "主动推送：当前会话原本未订阅。"
                 )
-    return "未知命令。可用：/status、/push here、/push off、/push status。"
+    return "未知命令。可用：/status、/keywords、/push here、/push off、/push status。"
 
 
 def _send_command_reply(inbound, text: str, app_id: str, secret: str,
@@ -1268,6 +1276,7 @@ def _ensure_adapter_state(state: dict) -> dict:
     """
     state.setdefault("owner_id", None)
     state.setdefault("group_id", None)
+    keywords_mod.ensure_keyword_state(state)
     return state
 
 
@@ -1368,6 +1377,8 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
                 "at": True,
                 "name": name_addresses_bot(content),
                 "context": False,
+                "keyword": False,
+                "keyword_hits": [],
                 "addressed": True,
             }
         item["mentioned"] = mentioned
@@ -1702,34 +1713,73 @@ def context_addresses_bot(content: str, recent: list) -> bool:
     return False
 
 
+def _keyword_obvious_other_addressee(data: dict, text: str) -> bool:
+    """True when a headless-looking message is clearly for someone
+    else, so a keyword hit must not wake this bot: a structured @
+    of another member, a hand-typed @ of another member, another
+    member named as vocative, or a third-person hand-off
+    （「你问问他」).  Anything less obvious still wakes the agent,
+    which reads the context and decides (keyword = trigger to
+    evaluate, never a forced reply)."""
+    mentions = [entry for entry in (data.get("mentions") or [])
+                if isinstance(entry, dict)]
+    if mentions and not any(entry.get("is_you") is True
+                            for entry in mentions):
+        return True
+    clean = re.sub(r"<@[^>]+>", "", text or "").strip()
+    others = [other for other in _OTHER_MEMBER_NAMES
+              if other not in bot_names()]
+    for other in others:
+        if re.search(r"[@＠]\s*" + re.escape(other), clean):
+            return True
+        if clean.startswith(other):
+            after = clean[len(other):].lstrip(" \t")
+            if not after or after[0] in "，：、？！,:?!你请" \
+                    or after.startswith(other):
+                return True
+    if any(marker in clean for marker in _THIRD_PERSON_REDIRECTS):
+        return True
+    return False
+
+
 def _group_message_addressed(data: dict, bot_id: str | None,
-                             recent: list | None = None) -> dict:
+                             recent: list | None = None,
+                             state: dict | None = None,
+                             now: float | None = None) -> dict:
     """Addressing verdict for a GROUP_MESSAGE_CREATE dispatch.
 
-    Returns ``{"at": bool, "name": bool, "context": bool,
-    "addressed": bool}``: ``at`` = the bot was @-mentioned;
-    ``name`` = the bot's name appears with context pointing at it
-    (see :func:`name_addresses_bot`); ``context`` = no @ and no
-    name, but the recent conversation shows the message is directed
-    at the bot (see :func:`context_addresses_bot`); ``addressed`` =
-    at or name or context. Only an addressed message may be
-    claimed, woken, or replied to; anything else is context only.
-    ``recent`` is the recent queue items in the same chat (used
-    only for the context verdict); None means "no context known"
-    and the context verdict is False.
+    Returns ``{"at", "name", "context", "keyword", "keyword_hits",
+    "addressed"}``.  ``at`` = selected @ OR hand-typed @ (the two
+    are equivalent, 涛爸 2026-12-11); ``name`` = the bot's name
+    with context pointing at it; ``context`` = no @/name but the
+    recent thread is directed at the bot; ``keyword`` = a truly
+    headless message (no @, no bot name at all) containing a
+    permanent or temporary keyword from this bot's library
+    (``bridge_core/keywords.py``).  A keyword hit only triggers
+    context evaluation by the agent — it does not force a reply.
+    ``addressed`` = at or name or context or keyword.  Matching is
+    pure here; the caller records the hit (and the temporary
+    word's +48h extension) only for an accepted headless item.
     """
-    # at = selected @ (structured mention) OR hand-typed @
-    # (「@小平安」 plain text) — the two are equivalent
-    # （涛爸 2026-12-11：手打 @ 和选择 @ 等同）.
-    at = _mentions_bot(data, bot_id) or hand_typed_at_bot(
-        data.get("content") or "")
-    name = name_addresses_bot(data.get("content") or "")
+    content = data.get("content") or ""
+    at = _mentions_bot(data, bot_id) or hand_typed_at_bot(content)
+    name = name_addresses_bot(content)
     context = False
+    keyword_hits: list = []
     if not at and not name:
-        context = context_addresses_bot(
-            data.get("content") or "", recent or [])
+        context = context_addresses_bot(content, recent or [])
+        clean = re.sub(r"<@[^>]+>", "", content)
+        # Headless means no @ and no bot name anywhere: a
+        # third-person name mention is not a keyword trigger.
+        if not any(bot_name and bot_name in clean
+                   for bot_name in bot_names()) \
+                and not _keyword_obvious_other_addressee(data, content):
+            keyword_hits = keywords_mod.match_keywords(
+                state, clean, bot_names=bot_names(), now=now)
+    keyword = bool(keyword_hits)
     return {"at": at, "name": name, "context": context,
-            "addressed": bool(at or name or context)}
+            "keyword": keyword, "keyword_hits": keyword_hits,
+            "addressed": bool(at or name or context or keyword)}
 
 
 def _recent_context(state: dict, chat_id, limit: int = 5) -> list:
@@ -1778,6 +1828,12 @@ def needs_reply(content: str, mentioned, recent: list | None = None) -> bool:
     if not isinstance(mentioned, dict):
         return True
     if mentioned.get("at") or mentioned.get("name"):
+        return True
+    if mentioned.get("keyword"):
+        # Keyword = trigger to evaluate, not a forced reply.  Keep
+        # the item for the agent, which reads the context and
+        # either replies or closes it keyword-irrelevant (feeding
+        # the temporary layer's downgrade/removal rule).
         return True
     if not mentioned.get("context"):
         return True
@@ -1847,6 +1903,7 @@ def filter_context_no_reply(state: dict, batch_items: list) -> list:
             and mentioned.get("context")
             and not mentioned.get("at")
             and not mentioned.get("name")
+            and not mentioned.get("keyword")
             and not needs_reply(
                 item.get("text") or "", mentioned,
                 recent=_recent_before(state, item))
@@ -1892,6 +1949,8 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     duplicate only — addressing no longer drops anything).
     """
     _ensure_adapter_state(state)
+    # Temporary keyword lifecycle: expired words die at intake.
+    keywords_mod.prune_temp_keywords(state, now=now)
     # Debug: log the raw mention shape so the @ format can be verified
     # against a live group message (no credentials in a dispatch).
     print(f"[qq] group message mentions={json.dumps(data.get('mentions'), ensure_ascii=False)} "
@@ -1907,7 +1966,8 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     if inbound is None:
         inbound = inbound_mod.normalize_qq_inbound(EV_GROUP, data)
     mentioned = _group_message_addressed(
-        data, bot_id, recent=_recent_context(state, inbound.chat_id))
+        data, bot_id, recent=_recent_context(state, inbound.chat_id),
+        state=state, now=now)
     inbound = inbound.with_mentioned(mentioned)
     # Strip a leading <@member_openid> marker ONLY when it is not the
     # bot's own mention. The bot's own @ is addressing evidence: if the
@@ -1938,6 +1998,14 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     item = ingest_group_at(state, data, now=now, mentioned_bot=mentioned["at"],
                            images=images, mentioned=mentioned,
                            inbound=inbound.with_text(content))
+    if item is not None and mentioned.get("keyword") \
+            and not mentioned.get("at") and not mentioned.get("name"):
+        # Accepted headless hit: record it and extend each
+        # temporary word by exactly 48 hours.  @/name messages
+        # never reach this branch, so they never extend life.
+        keywords_mod.record_headless_hits(
+            state, mentioned.get("keyword_hits") or [], now=now,
+            chat_id=inbound.chat_id, sender_name=inbound.user_name)
     if item is not None and not mentioned["addressed"]:
         # Context only: close at ingest so it can never be claimed,
         # woken, or replied to. It stays in the queue as context;
@@ -1991,6 +2059,8 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
             "at": False,
             "name": name_addresses_bot(inbound.text),
             "context": False,
+            "keyword": False,
+            "keyword_hits": [],
             "addressed": True,
         }
         item["inbound"] = inbound.with_mentioned(
@@ -2061,7 +2131,42 @@ def _infer_quote(state: dict, item: dict) -> dict | None:
             "sender_name": last.get("sender_name") or "",
             "referential": referential}
 
-def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
+def _recent_context_views(state: dict, item: dict,
+                          limit: int = 8) -> list:
+    """Bounded recent same-chat context for keyword/context items.
+
+    The checkpoint increment is empty when no usable checkpoint
+    exists (the cloud case), which left keyword evaluation with
+    no context to judge.  This carries the last few queue items
+    (sender, truncated text, verdict, bot reply) directly.
+    """
+    chat_id = str(item.get("chat_id") or "")
+    received = item.get("received_at") or 0
+    views = []
+    for other in state.get("queue") or []:
+        if not isinstance(other, dict):
+            continue
+        if str(other.get("chat_id") or "") != chat_id:
+            continue
+        if str(other.get("external_id") or "") == str(
+                item.get("external_id") or ""):
+            continue
+        if (other.get("received_at") or 0) > received:
+            continue
+        mentioned = other.get("mentioned") or {}
+        views.append({
+            "sender_name": other.get("sender_name") or "",
+            "text": (other.get("text") or "")[:200],
+            "status": other.get("status") or "",
+            "addressed": bool(mentioned.get("addressed"))
+            if isinstance(mentioned, dict) else False,
+            "reply_text": (other.get("reply_text") or "")[:200],
+        })
+    return views[-limit:]
+
+
+def _payload_item(state: dict, item: dict, expired_ids: set,
+                  include_recent: bool = False) -> dict:
     # Defensive field access: a queue item missing a field must not
     # throw and poison the whole batch (2026-12-10 曦仔: 认领停摆时
     # 入站还照常，是这个版本的真 bug — a claim failure must never
@@ -2080,7 +2185,8 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         # addressed by construction under every rule so far, so
         # the default is addressed=True.
         "mentioned": item.get("mentioned") or {
-            "at": True, "name": False, "context": False, "addressed": True,
+            "at": True, "name": False, "context": False,
+            "keyword": False, "keyword_hits": [], "addressed": True,
         },
         # Inbound images (v1.0.5): metadata + local path per image
         # (never the bytes). Empty for text-only items and for items
@@ -2092,6 +2198,19 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         "quote": _infer_quote(state, item),
         "raw_field_names": item.get("raw_field_names") or [],
     }
+    mentioned = view["mentioned"] if isinstance(
+        view["mentioned"], dict) else {}
+    view["keyword_hits"] = mentioned.get("keyword_hits") or []
+    if mentioned.get("keyword") and not mentioned.get("at") \
+            and not mentioned.get("name"):
+        view["addressing_instruction"] = (
+            "keyword trigger only: read recent_context/quote, "
+            "judge whether this is related to you and needs a "
+            "reply; reply @sender only if relevant, otherwise "
+            "close done reason=keyword-irrelevant without replying")
+    if include_recent or mentioned.get("keyword") \
+            or mentioned.get("context"):
+        view["recent_context"] = _recent_context_views(state, item)
     if item.get("chat_type") == "group":
         context = [
             entry
@@ -2133,14 +2252,6 @@ def build_payload(state: dict, batch: dict,
                 "into a QQ payload"
             )
     expired_ids = _expired_external_ids(state)
-    items = [_payload_item(state, item, expired_ids) for item in batch["items"]]
-    payload = {
-        "platform": PLATFORM,
-        "claim_token": batch["claim_token"],
-        "count": len(items),
-        "items": items,
-    }
-    payload.update(items[0])
     # Checkpoint context: summary of processed history + increment.
     # v1.0.8: the increment is bounded (bounded_incremental_context
     # caps it at QQ_BRIDGE_INCREMENT_MAX=20 and rolls the excess
@@ -2157,12 +2268,35 @@ def build_payload(state: dict, batch: dict,
                 str(it.get("external_id") or "") for it in batch["items"]
             }
             chat_id = batch["items"][0].get("chat_id") if batch["items"] else None
+            # Latency: explicit @/name wakes carry a smaller
+            # increment; keyword/context evaluation keeps the
+            # full bounded window it needs to judge relevance.
+            needs_context = any(
+                isinstance(it.get("mentioned"), dict)
+                and (it["mentioned"].get("keyword")
+                     or it["mentioned"].get("context"))
+                and not it["mentioned"].get("at")
+                and not it["mentioned"].get("name")
+                for it in batch["items"])
             summary, inc = checkpoint_mod.bounded_incremental_context(
-                state, checkpoint, chat_id, exclude=batch_ids)
+                state, checkpoint, chat_id, exclude=batch_ids,
+                max_increment=None if needs_context else 8)
             increment = inc
     except Exception:
         summary = None
         increment = []
+    items = [
+        _payload_item(state, item, expired_ids,
+                      include_recent=not increment)
+        for item in batch["items"]
+    ]
+    payload = {
+        "platform": PLATFORM,
+        "claim_token": batch["claim_token"],
+        "count": len(items),
+        "items": items,
+    }
+    payload.update(items[0])
     payload["context_summary"] = summary
     payload["context_increment"] = increment
     return payload
@@ -2675,8 +2809,12 @@ def _lane_of_pending(state: dict, short_view: dict):
 # --------------------------------------------------------------------------
 
 def coalesce_seconds() -> int:
-    """Settle window for burst coalescing (default 10s)."""
-    return _env_int("QQ_BRIDGE_COALESCE_SECONDS", 10)
+    """Settle window for burst coalescing (default 3s).
+
+    Latency upgrade: the old 10s settle plus a 10s sweep could
+    hold a name/context/keyword call for ~20s before claim.
+    Owner and explicit-@ messages still bypass entirely."""
+    return _env_int("QQ_BRIDGE_COALESCE_SECONDS", 3)
 
 
 def _coalesce_ready(state: dict, now: float | None = None) -> bool:
@@ -2737,11 +2875,14 @@ def _coalesce_ready(state: dict, now: float | None = None) -> bool:
 # Daemon (intake + claim + wake payload)
 # --------------------------------------------------------------------------
 
-def _claim_and_payload(store: JsonStateStore) -> dict | None:
-    batch_size = _env_int("QQ_BRIDGE_BATCH_SIZE", queue_core.DEFAULT_BATCH_SIZE)
+def _claim_and_payload(store: JsonStateStore,
+                       placeholder_sender=None) -> dict | None:
+    batch_size = _env_int("QQ_BRIDGE_BATCH_SIZE", 3)
     stale_ttl = float(_env_int("QQ_BRIDGE_STALE_TTL", int(queue_core.DEFAULT_STALE_TTL)))
+    placeholder_target = None
     with store.transaction() as state:
         _ensure_adapter_state(state)
+        keywords_mod.prune_temp_keywords(state)
         # Context checkpoint (v1.0.4): advance over newly-done items
         # here too (the daemon previously never advanced it — only
         # --done and the hook/wait scripts did — so the increment
@@ -2755,26 +2896,38 @@ def _claim_and_payload(store: JsonStateStore) -> dict | None:
         # retries within seconds. Owner messages bypass the hold.
         if not _coalesce_ready(state):
             return None
-        batch = queue_core.claim_batch(
-            state, platform=PLATFORM, batch_size=batch_size,
-            stale_ttl=stale_ttl,
-            group_pending_ttl=queue_core.DEFAULT_GROUP_PENDING_TTL,
-            private_pending_ttl=None,
-        )
-        if batch is None:
+        # Claim, drop context-no-reply items, and if a whole lane
+        # filtered out, immediately try the next lane instead of
+        # waiting for the next sweep/poll tick.
+        for _attempt in range(4):
+            batch = queue_core.claim_batch(
+                state, platform=PLATFORM, batch_size=batch_size,
+                stale_ttl=stale_ttl,
+                group_pending_ttl=queue_core.DEFAULT_GROUP_PENDING_TTL,
+                private_pending_ttl=None,
+            )
+            if batch is None:
+                return None
+            touch_heartbeat("intake")
+            kept = filter_context_no_reply(state, batch["items"])
+            if kept:
+                break
+        else:
             return None
-        touch_heartbeat("intake")
-        # Reply evaluation (v1.0.8 step 2): context-addressed items
-        # that need no reply are closed here (context-no-reply) and
-        # never reach a wake payload.
-        kept = filter_context_no_reply(state, batch["items"])
-        if not kept:
-            return None
-        return build_payload(state, {"claim_token": batch["claim_token"],
-                                     "items": kept})
+        placeholder_target = claim_placeholder_target(
+            {"items": kept}, state=state)
+        payload = build_payload(
+            state, {"claim_token": batch["claim_token"], "items": kept})
+    if placeholder_target is not None and placeholder_sender is not None:
+        try:
+            placeholder_sender(placeholder_target)
+        except Exception:
+            pass
+    return payload
 
 
-def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
+def _safe_claim_and_payload(store: JsonStateStore,
+                            placeholder_sender=None) -> dict | None:
     """Claim a batch and build its payload, never raising.
 
     A claim failure must never take down intake: when claiming
@@ -2784,7 +2937,8 @@ def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
     self-heals instead of stalling the lane (2026-12-10 曦仔 bug).
     """
     try:
-        return _claim_and_payload(store)
+        return _claim_and_payload(
+            store, placeholder_sender=placeholder_sender)
     except Exception as exc:  # noqa: BLE001 - claim must never kill intake
         print(f"[qq] claim failed (will retry on sweep): {exc!r}",
               flush=True)
@@ -2792,7 +2946,7 @@ def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
 
 
 def _claim_sweep(store: JsonStateStore, stop: "threading.Event",
-                 interval: float) -> None:
+                 interval: float, placeholder_sender=None) -> None:
     """Background sweep: claim pending items even when no new
     message arrives.
 
@@ -2803,7 +2957,8 @@ def _claim_sweep(store: JsonStateStore, stop: "threading.Event",
     claim self-heals instead of needing a restart.
     """
     while not stop.wait(interval):
-        payload = _safe_claim_and_payload(store)
+        payload = _safe_claim_and_payload(
+            store, placeholder_sender=placeholder_sender)
         if payload is not None:
             print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -2819,6 +2974,10 @@ def run_daemon(app_id: str, secret: str) -> int:
     # One downloader for the daemon lifetime; the token is fetched
     # lazily on the first image download, not at connect time.
     downloader = AttachmentDownloader(app_id, secret)
+
+    def _placeholder_sender(target):
+        spawn_claim_placeholder(
+            target, app_id, secret, store=store)
 
     def _should_collect_images(event_type: str, data: dict) -> bool:
         """Gate for inbound image downloads: only fetch images for a
@@ -2924,7 +3083,8 @@ def run_daemon(app_id: str, secret: str) -> int:
         # the sweep (default 10s) claims everything else, after
         # the coalesce settle window.
         if is_owner_item:
-            payload = _safe_claim_and_payload(store)
+            payload = _safe_claim_and_payload(
+                store, placeholder_sender=_placeholder_sender)
             if payload is not None:
                 print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -2938,10 +3098,11 @@ def run_daemon(app_id: str, secret: str) -> int:
     # primary claim path for non-owner messages (on-dispatch claims
     # only the owner's), so it must tick faster than the settle
     # window — default 10s (was 30s), still env-overridable.
-    sweep_interval = float(_env_int("QQ_BRIDGE_SWEEP_SECONDS", 10))
+    sweep_interval = float(_env_int("QQ_BRIDGE_SWEEP_SECONDS", 2))
     sweep_stop = threading.Event()
     sweep_thread = threading.Thread(
-        target=_claim_sweep, args=(store, sweep_stop, sweep_interval),
+        target=_claim_sweep,
+        args=(store, sweep_stop, sweep_interval, _placeholder_sender),
         name="qq-claim-sweep", daemon=True,
     )
     sweep_thread.start()
@@ -3057,6 +3218,15 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             file=sys.stderr,
         )
         return {"ok": False, "stage": "unknown"}
+    try:
+        with store.transaction() as state:
+            _ensure_adapter_state(state)
+            _learn_from_reply_in_state(
+                state,
+                queue_core.find_item(state, PLATFORM, external_id),
+                text)
+    except Exception:
+        pass  # learning never turns a delivered reply unknown
     return {"ok": True, "message_id": message_id}
 
 
@@ -3157,47 +3327,198 @@ def send_placeholder(chat_type: str, chat_id: str, text: str,
 PLACEHOLDER_TEXT = "收到，正在处理…"
 
 
-def claim_placeholder_target(batch: dict):
+_ACK_ONLY_RE = re.compile(
+    r"^\s*(?:<@[^>]+>\s*)?[@＠]?\s*\S{0,12}?"
+    r"(收到|知悉|确认收到|好的|明白了|谢谢|辛苦了)")
+_PLACEHOLDER_TASK_CUES = (
+    "?", "？", "吗", "请", "帮", "处理", "升级", "测试", "查",
+    "发", "报", "修", "改", "看", "回答", "回复", "解决",
+)
+
+
+def _placeholder_eligible(item: dict, state: dict | None = None) -> bool:
+    """A placeholder promises a reply, so only send one when a
+    reply is actually expected: explicit @/name or context items
+    that need a reply.  Keyword-only items are evaluation-only
+    (the agent may close them silently) and ack-only confirmations
+    must not be answered with "收到，正在处理…"."""
+    mentioned = item.get("mentioned")
+    if isinstance(mentioned, dict):
+        if not mentioned.get("addressed"):
+            return False
+        if mentioned.get("keyword") and not mentioned.get("at") \
+                and not mentioned.get("name"):
+            return False
+    text = item.get("text") or ""
+    if _ACK_ONLY_RE.search(text) and not any(
+            cue in text for cue in _PLACEHOLDER_TASK_CUES):
+        return False
+    if isinstance(mentioned, dict) and mentioned.get("context") \
+            and not mentioned.get("at") and not mentioned.get("name"):
+        return needs_reply(text, mentioned, recent=[])
+    return True
+
+
+def claim_placeholder_target(batch: dict, state: dict | None = None):
     """Decide + mark the claim-time placeholder (latency fix).
 
-    Called inside the claim transaction: if the batch holds an
-    addressed item that has not had a placeholder yet, mark it
-    ``placeholder_sent_at`` (so a lease-recycle re-claim never
-    double-posts) and return (chat_type, chat_id, text). The
-    actual send happens after the transaction commits, in a
-    thread, and its failure never blocks the real reply.
+    Called inside the claim transaction.  Marks
+    ``placeholder_marked_at``/``placeholder_sent_at`` so a
+    lease-recycle re-claim never double-posts, and returns a
+    target dict; the send happens after commit in a thread and
+    records ``placeholder_delivered_at``/message id on success,
+    which is what claim->placeholder latency is measured from.
     """
     for item in (batch or {}).get("items") or []:
         if not isinstance(item, dict):
             continue
-        mentioned = item.get("mentioned")
-        if isinstance(mentioned, dict) and not mentioned.get("addressed"):
-            continue
         if item.get("placeholder_sent_at"):
             continue
-        item["placeholder_sent_at"] = time.time()
-        chat_type = "group" if item.get("chat_type") == "group" else "c2c"
-        return chat_type, str(item.get("chat_id") or ""), PLACEHOLDER_TEXT
+        if not _placeholder_eligible(item, state=state):
+            continue
+        now = time.time()
+        item["placeholder_marked_at"] = now
+        item["placeholder_sent_at"] = now
+        return {
+            "external_id": str(item.get("external_id") or ""),
+            "chat_type": "group" if item.get("chat_type") == "group"
+            else "c2c",
+            "chat_id": str(item.get("chat_id") or ""),
+            "text": PLACEHOLDER_TEXT,
+            "claimed_at": item.get("claimed_at"),
+            "marked_at": now,
+        }
     return None
 
 
 def spawn_claim_placeholder(target, app_id: str, secret: str,
-                            limiter=None) -> None:
-    """Fire the claim placeholder in a daemon thread (best effort)."""
-    if not target or not target[1]:
+                            limiter=None, store=None) -> None:
+    """Fire the claim placeholder in a daemon thread (best effort).
+
+    ``target`` is the dict from :func:`claim_placeholder_target`
+    (a legacy ``(chat_type, chat_id, text)`` tuple still works).
+    With ``store``, the delivery outcome is recorded on the item
+    so claim->placeholder latency is measured, not assumed.
+    """
+    if not target:
         return
-    chat_type, chat_id, text = target
+    if isinstance(target, dict):
+        chat_type = target.get("chat_type") or "group"
+        chat_id = target.get("chat_id") or ""
+        text = target.get("text") or PLACEHOLDER_TEXT
+        external_id = target.get("external_id") or ""
+    else:
+        chat_type, chat_id, text = target
+        external_id = ""
+    if not chat_id:
+        return
 
     def _send():
+        result = {"ok": False, "stage": "unknown"}
         try:
-            send_placeholder(chat_type, chat_id, text,
-                             app_id, secret, limiter=limiter)
+            result = send_placeholder(
+                chat_type, chat_id, text, app_id, secret,
+                limiter=limiter)
         except Exception as exc:  # never block the real reply
             print(f"[qq] claim placeholder failed: {exc!r}",
                   file=sys.stderr)
+        if store is not None and external_id:
+            try:
+                with store.transaction() as state:
+                    _ensure_adapter_state(state)
+                    item = queue_core.find_item(
+                        state, PLATFORM, external_id)
+                    if item is not None:
+                        if result.get("ok"):
+                            item["placeholder_delivered_at"] = time.time()
+                            item["placeholder_message_id"] = str(
+                                result.get("message_id") or "")
+                        else:
+                            item["placeholder_failed_at"] = time.time()
+                            item["placeholder_failure_stage"] = str(
+                                result.get("stage") or "unknown")
+            except Exception:
+                pass
 
     threading.Thread(target=_send, name="qq-claim-placeholder",
                      daemon=True).start()
+
+
+def _keyword_hits_of(item: dict | None) -> list:
+    mentioned = (item or {}).get("mentioned")
+    if isinstance(mentioned, dict):
+        return mentioned.get("keyword_hits") or []
+    return []
+
+
+def _learn_from_reply_in_state(state: dict, item: dict | None,
+                               reply_text: str) -> None:
+    """Self-expand temp keywords + relevant feedback after a reply.
+
+    Runs inside the caller's transaction.  Candidates come from
+    the reply and the original message; expansion only ever
+    enters the temporary layer.
+    """
+    if item is None:
+        return
+    hits = _keyword_hits_of(item)
+    if hits:
+        keywords_mod.keyword_feedback(
+            state, [hit.get("keyword") for hit in hits
+                    if isinstance(hit, dict)], relevant=True)
+    keywords_mod.learn_from_text(
+        state,
+        (reply_text or "") + "\n" + (item.get("text") or ""),
+        source=f"reply:{str(item.get('external_id') or '')[-8:]}",
+        bot_names=bot_names())
+
+
+def _keyword_feedback_for_done(state: dict, item: dict | None,
+                               reason: str | None) -> None:
+    """Irrelevant feedback when the agent closes a keyword item
+    without replying.  Ack-only is not irrelevant."""
+    if item is None:
+        return
+    if (reason or "") not in ("keyword-irrelevant",
+                              "context-no-reply", "not-addressed"):
+        return
+    hits = _keyword_hits_of(item)
+    if hits:
+        keywords_mod.keyword_feedback(
+            state, [hit.get("keyword") for hit in hits
+                    if isinstance(hit, dict)], relevant=False)
+
+
+def _keyword_cli(store, args) -> int | None:
+    """Keyword operator commands; None when not a keyword command.
+
+    These never need the AppSecret: they only touch this bot's
+    state (permanent layer is manual, temp layer self-expands).
+    """
+    if not (getattr(args, "keywords", False)
+            or getattr(args, "keyword_add_temp", None)
+            or getattr(args, "keyword_add_permanent", None)
+            or getattr(args, "keyword_feedback", None)):
+        return None
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        if args.keyword_add_temp:
+            result = keywords_mod.add_temp_keywords(
+                state, args.keyword_add_temp,
+                source=args.keyword_source or "agent-cli",
+                bot_names=bot_names())
+        elif args.keyword_add_permanent:
+            result = keywords_mod.add_permanent_keywords(
+                state, args.keyword_add_permanent)
+        elif args.keyword_feedback:
+            word, verdict = args.keyword_feedback
+            result = keywords_mod.keyword_feedback(
+                state, [word], relevant=(verdict == "relevant"))
+        else:
+            result = keywords_mod.keyword_summary(
+                state, bot_names=bot_names(), prune=True)
+    _print_json({"ok": True, **result})
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -3241,10 +3562,33 @@ def main(argv: list[str] | None = None) -> int:
                         help="Expire stale pending conversation items.")
     parser.add_argument("--adopt", metavar="OWNER_OPENID",
                         help="Bind the owner QQ user openid once.")
+    parser.add_argument("--keywords", action="store_true",
+                        help="Show permanent/temp keyword library "
+                        "with remaining temp life.")
+    parser.add_argument("--keyword-add-temp", nargs="+", metavar="WORD",
+                        help="Self-expand temporary keyword(s) "
+                        "(7-day life, headless hit +48h).")
+    parser.add_argument("--keyword-add-permanent", nargs="+",
+                        metavar="WORD",
+                        help="Manually add permanent keyword(s).")
+    parser.add_argument("--keyword-source", default="agent-cli",
+                        help="Source label for --keyword-add-temp.")
+    parser.add_argument("--keyword-feedback", nargs=2,
+                        metavar=("WORD", "relevant|irrelevant"),
+                        help="Agent relevance feedback for a temp word.")
+    parser.add_argument("--keyword-state-path", default=None,
+                        help="State file for keyword commands "
+                        "(cloud: the bot SQLite db).")
     parser.add_argument("--push-subscribed", action="store_true",
                         help="Send stdin text proactively to every "
                         "/push here subscribed conversation.")
     args = parser.parse_args(argv)
+
+    if args.keywords or args.keyword_add_temp \
+            or args.keyword_add_permanent or args.keyword_feedback:
+        keyword_store = JsonStateStore(
+            args.keyword_state_path or state_path())
+        return _keyword_cli(keyword_store, args)
 
     try:
         app_id = read_app_id(args.app_id)
@@ -3337,11 +3681,14 @@ def main(argv: list[str] | None = None) -> int:
         evidence = args.done[3] if len(args.done) > 3 else ""
         with store.transaction() as state:
             _ensure_adapter_state(state)
+            _done_item = queue_core.find_item(
+                state, PLATFORM, external_id)
             ok = queue_core.mark_done(
                 state, PLATFORM, external_id, claim_token,
                 reason=reason, evidence=evidence,
             )
             if ok:
+                _keyword_feedback_for_done(state, _done_item, reason)
                 # Context checkpoint (v1.0.4): a batch is processed
                 # once its items are done. Advance the checkpoint
                 # over newly-done items (high-water mark only); a

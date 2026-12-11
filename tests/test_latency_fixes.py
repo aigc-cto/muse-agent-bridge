@@ -109,8 +109,8 @@ class TestClaimPlaceholder(unittest.TestCase):
                 "mentioned": {"addressed": True}}
         batch = {"items": [item]}
         target = qq_adapter.claim_placeholder_target(batch)
-        self.assertEqual(target[0], "group")
-        self.assertEqual(target[1], "G")
+        self.assertEqual(target["chat_type"], "group")
+        self.assertEqual(target["chat_id"], "G")
         self.assertTrue(item["placeholder_sent_at"])
         self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
 

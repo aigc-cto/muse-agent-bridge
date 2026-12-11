@@ -73,7 +73,7 @@ def _addressed_item(external_id, text, sender="MEMBER1", **extra):
         "status": "done",
         "replied_at": None,
         "mentioned": {"at": True, "name": False, "context": False,
-                      "addressed": True},
+                      "keyword": False, "keyword_hits": [], "addressed": True},
     }
     item.update(extra)
     return item
@@ -82,7 +82,7 @@ def _addressed_item(external_id, text, sender="MEMBER1", **extra):
 def _context_item(external_id, text, sender="MEMBER1"):
     item = _addressed_item(external_id, text, sender=sender)
     item["mentioned"] = {"at": False, "name": False, "context": True,
-                         "addressed": True}
+                         "keyword": False, "keyword_hits": [], "addressed": True}
     return item
 
 
@@ -127,7 +127,7 @@ class TestContextAddressesBot(unittest.TestCase):
             "chat_id": GROUP_OPENID, "text": "今天天气不错",
             "status": "done", "replied_at": None,
             "mentioned": {"at": False, "name": False, "context": False,
-                          "addressed": False},
+                          "keyword": False, "keyword_hits": [], "addressed": False},
         }]
         self.assertFalse(qq_adapter.context_addresses_bot(
             "你帮我看看", recent))
@@ -169,7 +169,8 @@ class TestContextIngest(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["mentioned"], {
-            "at": False, "name": False, "context": True, "addressed": True})
+            "at": False, "name": False, "context": True,
+            "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_plain_chatter_still_context_only(self):
         state = _fresh_state()
@@ -181,7 +182,7 @@ class TestContextIngest(unittest.TestCase):
         self.assertEqual(item["done_reason"], "context-only")
         self.assertEqual(item["mentioned"], {
             "at": False, "name": False, "context": False,
-            "addressed": False})
+            "keyword": False, "keyword_hits": [], "addressed": False})
 
     def test_third_person_still_context_only(self):
         state = _fresh_state()
@@ -200,12 +201,12 @@ class TestNeedsReply(unittest.TestCase):
 
     def test_at_call_always_needs_reply(self):
         mentioned = {"at": True, "name": False, "context": False,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertTrue(qq_adapter.needs_reply("小平安你好", mentioned, []))
 
     def test_name_call_always_needs_reply(self):
         mentioned = {"at": False, "name": True, "context": False,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertTrue(qq_adapter.needs_reply("小平安你好", mentioned, []))
 
     def test_legacy_item_needs_reply(self):
@@ -213,31 +214,31 @@ class TestNeedsReply(unittest.TestCase):
 
     def test_context_question_needs_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertTrue(qq_adapter.needs_reply(
             "你到底行不行啊？", mentioned, []))
 
     def test_context_reply_reference_needs_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertTrue(qq_adapter.needs_reply(
             "怎么还没回复我", mentioned, []))
 
     def test_context_greeting_needs_no_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertFalse(qq_adapter.needs_reply("哦", mentioned, []))
         self.assertFalse(qq_adapter.needs_reply("哈哈", mentioned, []))
         self.assertFalse(qq_adapter.needs_reply("好的", mentioned, []))
 
     def test_context_plain_statement_needs_no_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         self.assertFalse(qq_adapter.needs_reply("你还在啊", mentioned, []))
 
     def test_context_already_answered_needs_no_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         recent = [_addressed_item(
             "P1", "你到底行不行啊？", replied_at=1234567890.0)]
         self.assertFalse(qq_adapter.needs_reply(
@@ -245,7 +246,7 @@ class TestNeedsReply(unittest.TestCase):
 
     def test_context_same_text_unanswered_needs_reply(self):
         mentioned = {"at": False, "name": False, "context": True,
-                     "addressed": True}
+                     "keyword": False, "keyword_hits": [], "addressed": True}
         recent = [_addressed_item("P1", "你到底行不行啊？")]
         self.assertTrue(qq_adapter.needs_reply(
             "你到底行不行啊？", mentioned, recent))
@@ -510,7 +511,7 @@ class TestCoalesce(unittest.TestCase):
 
     def _name_mentioned(self):
         return {"at": False, "name": True, "context": False,
-                "addressed": True}
+                "keyword": False, "keyword_hits": [], "addressed": True}
 
     def test_owner_claims_immediately(self):
         state, now = self._state_with_pending([
@@ -598,16 +599,16 @@ class TestBuildPayloadBounded(unittest.TestCase):
             "text": "小平安，升级好了吗",
             "status": "claimed", "claim_token": "tok",
             "mentioned": {"at": False, "name": True, "context": False,
-                          "addressed": True},
+                          "keyword": False, "keyword_hits": [], "addressed": True},
         }
         state["queue"].append(batch_item)
         payload = qq_adapter.build_payload(
             state, {"claim_token": "tok", "items": [batch_item]},
             checkpoint=checkpoint)
-        self.assertLessEqual(len(payload["context_increment"]), 20)
+        self.assertLessEqual(len(payload["context_increment"]), 8)
         self.assertIn("rolled", payload["context_summary"])
         self.assertEqual(
-            payload["context_summary"]["rolled"]["count"], 31)
+            payload["context_summary"]["rolled"]["count"], 43)
 
 
 if __name__ == "__main__":

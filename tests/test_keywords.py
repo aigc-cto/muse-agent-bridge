@@ -1,0 +1,298 @@
+"""Two-layer keyword library tests （涛爸 2026-12-11).
+
+Permanent layer is manual per bot; temporary layer self-expands,
+lives seven days initially, and each headless hit adds exactly
+48 hours.  Keyword hits trigger evaluation, never a forced reply.
+No network or credentials.
+"""
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from bridge_core import inbound as inbound_mod
+from bridge_core import keywords as keywords_mod
+from bridge_core import qq as qq_adapter
+from bridge_core import queue as queue_core
+
+GROUP = "GROUP_TEST"
+OWNER = "OWNER_TEST"
+OTHER = "OTHER_TEST"
+DAY = 86400
+
+
+def _data(message_id="M1", content="hello", sender=OTHER, mentions=None):
+    return {
+        "id": message_id,
+        "content": content,
+        "timestamp": "2026-12-11T23:00:00+08:00",
+        "group_openid": GROUP,
+        "author": {"member_openid": sender, "username": "someone",
+                   "bot": False},
+        "mentions": mentions or [],
+        "attachments": [],
+    }
+
+
+class KeywordCase(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {
+            "QQ_BRIDGE_BOT_NAMES": "小平安",
+            "QQ_BRIDGE_KEYWORDS_PERMANENT": "",
+            "QQ_BRIDGE_KEYWORDS_FILE": "",
+            "QQ_BRIDGE_KEYWORD_TEMP_CAPACITY": "200",
+        })
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def state(self):
+        state = {"owner_id": OWNER, "group_id": GROUP, "queue": []}
+        qq_adapter._ensure_adapter_state(state)
+        return state
+
+
+class TestPermanentLayer(KeywordCase):
+    def test_xiaopingan_profile_only_for_xiaopingan(self):
+        words = keywords_mod.permanent_keywords(
+            {}, bot_names=("小平安",))
+        for word in ("小平安", "技术总监", "CTO", "云桥", "桥",
+                     "织梦", "画布", "寻址", "mesh", "claim",
+                     "fence", "QQ bot"):
+            self.assertIn(word, words)
+        other = keywords_mod.permanent_keywords(
+            {}, bot_names=("小月亮",))
+        self.assertIn("小月亮", other)
+        self.assertNotIn("技术总监", other)
+
+    def test_env_and_state_permanent(self):
+        with mock.patch.dict(os.environ, {
+                "QQ_BRIDGE_KEYWORDS_PERMANENT": "产品经理,PRD"}):
+            state = self.state()
+            result = keywords_mod.add_permanent_keywords(
+                state, ["原型", "原型", "api_token"])
+            self.assertEqual(result["added"], ["原型"])
+            self.assertEqual(result["rejected"], ["api_token"])
+            words = keywords_mod.permanent_keywords(
+                state, bot_names=("小月亮",))
+            self.assertIn("产品经理", words)
+            self.assertIn("PRD", words)
+            self.assertIn("原型", words)
+
+
+class TestTempLifecycle(KeywordCase):
+    def test_initial_week_headless_hit_adds_48h_not_reset(self):
+        state = self.state()
+        now = 1_000_000.0
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划"], source="project", now=now,
+            bot_names=("小平安",))
+        row = state["keyword_temp"][0]
+        self.assertEqual(row["created_at"], now)
+        self.assertEqual(row["last_hit_at"], now)
+        self.assertEqual(row["expires_at"], now + 7 * DAY)
+
+        hit_at = now + 6 * DAY
+        hits = keywords_mod.match_keywords(
+            state, "星尘计划推进到哪了", bot_names=("小平安",),
+            now=hit_at)
+        self.assertEqual(hits[0]["layer"], "temp")
+        keywords_mod.record_headless_hits(
+            state, hits, now=hit_at, chat_id=GROUP)
+        # +48h on the old expiry, not hit_at + 7 days.
+        self.assertEqual(row["expires_at"], now + 9 * DAY)
+        self.assertEqual(row["last_hit_at"], hit_at)
+        self.assertEqual(row["hits"], 1)
+
+    def test_at_and_name_messages_do_not_extend(self):
+        state = self.state()
+        now = 1_000_000.0
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划"], source="project", now=now,
+            bot_names=("小平安",))
+        expires = state["keyword_temp"][0]["expires_at"]
+        for index, content in enumerate((
+                "@小平安 星尘计划推进到哪了",
+                "小平安，星尘计划推进到哪了")):
+            item = qq_adapter.ingest_group_message(
+                state, _data(f"M{index}", content), "BOT_ID",
+                now=now + DAY)
+            self.assertTrue(item["mentioned"]["addressed"])
+            self.assertFalse(item["mentioned"]["keyword"])
+        self.assertEqual(state["keyword_temp"][0]["expires_at"], expires)
+        self.assertEqual(state["keyword_temp"][0]["hits"], 0)
+
+    def test_headless_ingest_extends_and_expired_pruned(self):
+        state = self.state()
+        now = 1_000_000.0
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划", "旧词项目"], source="project", now=now,
+            bot_names=("小平安",))
+        item = qq_adapter.ingest_group_message(
+            state, _data("M1", "星尘计划推进到哪了"), "BOT_ID",
+            now=now + DAY)
+        self.assertEqual(item["status"], "pending")
+        self.assertTrue(item["mentioned"]["keyword"])
+        self.assertEqual(
+            item["mentioned"]["keyword_hits"][0]["keyword"], "星尘计划")
+        row = next(r for r in state["keyword_temp"]
+                   if r["keyword"] == "星尘计划")
+        self.assertEqual(row["expires_at"], now + 9 * DAY)
+
+        removed = keywords_mod.prune_temp_keywords(
+            state, now=now + 8 * DAY)
+        self.assertEqual(removed, ["旧词项目"])
+        self.assertEqual(
+            [r["keyword"] for r in state["keyword_temp"]], ["星尘计划"])
+
+    def test_capacity_generic_and_credential_rejected(self):
+        state = self.state()
+        with mock.patch.dict(os.environ, {
+                "QQ_BRIDGE_KEYWORD_TEMP_CAPACITY": "2"}):
+            result = keywords_mod.add_temp_keywords(
+                state,
+                ["甲项目", "乙项目", "丙项目", "这个", "x",
+                 "secret-token", "密码123"],
+                source="test", now=1000.0, bot_names=("小平安",))
+        self.assertEqual(len(state["keyword_temp"]), 2)
+        self.assertIn("这个", result["rejected"])
+        self.assertIn("secret-token", result["rejected"])
+
+    def test_feedback_downgrade_remove_and_relevant(self):
+        state = self.state()
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划"], source="project", now=1000.0,
+            bot_names=("小平安",))
+        for _ in range(2):
+            keywords_mod.keyword_feedback(
+                state, ["星尘计划"], relevant=False, now=1001.0)
+        self.assertEqual(len(state["keyword_temp"]), 1)
+        keywords_mod.keyword_feedback(
+            state, ["星尘计划"], relevant=True, now=1002.0)
+        self.assertEqual(
+            state["keyword_temp"][0]["irrelevant_count"], 0)
+        for _ in range(3):
+            result = keywords_mod.keyword_feedback(
+                state, ["星尘计划"], relevant=False, now=1003.0)
+        self.assertEqual(result["removed"], ["星尘计划"])
+        self.assertEqual(state["keyword_temp"], [])
+
+    def test_extract_and_learn_from_reply(self):
+        state = self.state()
+        result = keywords_mod.learn_from_text(
+            state,
+            "「星尘计划」v2.0.5 已部署，mesh 通道和画布模块都通了，"
+            "token 不要进库",
+            source="reply:M1", now=1000.0, bot_names=("小平安",))
+        words = [row["keyword"] for row in state["keyword_temp"]]
+        self.assertIn("星尘计划", words)
+        self.assertIn("v2.0.5", words)
+        self.assertNotIn("mesh", words)  # already permanent
+        self.assertFalse(any("token" in word for word in words))
+        self.assertTrue(result["added"])
+
+
+class TestKeywordAddressing(KeywordCase):
+    def test_permanent_headless_triggers_evaluation(self):
+        state = self.state()
+        item = qq_adapter.ingest_group_message(
+            state, _data("M1", "云桥又慢了，看看哪段卡住"), "BOT_ID",
+            now=1000.0)
+        self.assertEqual(item["status"], "pending")
+        self.assertTrue(item["mentioned"]["keyword"])
+        layers = {hit["layer"]
+                  for hit in item["mentioned"]["keyword_hits"]}
+        self.assertEqual(layers, {"permanent"})
+        payload = qq_adapter.build_payload(
+            state, {"claim_token": "t", "items": [item]},
+            checkpoint=None)
+        self.assertIn("keyword trigger only",
+                      payload["items"][0]["addressing_instruction"])
+        self.assertIn("recent_context", payload["items"][0])
+
+    def test_other_addressee_and_third_person_do_not_trigger(self):
+        state = self.state()
+        cases = [
+            _data("M1", "@小月亮 云桥你看看"),
+            _data("M2", "小月亮，云桥你看看"),
+            _data("M3", "小平安还没回，云桥先放着"),
+            _data("M4", "云桥的事你问问他"),
+            _data("M5", "<@MEMBER9> 云桥你看看",
+                  mentions=[{"id": "MEMBER9", "is_you": False}]),
+        ]
+        for data in cases:
+            item = qq_adapter.ingest_group_message(
+                state, data, "BOT_ID", now=1000.0)
+            self.assertFalse(item["mentioned"]["keyword"], data)
+            self.assertEqual(item["status"], "done", data)
+
+    def test_keyword_only_no_placeholder_ack_only_no_placeholder(self):
+        keyword_item = {
+            "external_id": "M1", "chat_type": "group",
+            "chat_id": GROUP, "text": "云桥又慢了",
+            "mentioned": {"at": False, "name": False,
+                          "context": False, "keyword": True,
+                          "addressed": True},
+        }
+        self.assertIsNone(qq_adapter.claim_placeholder_target(
+            {"items": [keyword_item]}))
+        ack_item = {
+            "external_id": "M2", "chat_type": "group",
+            "chat_id": GROUP, "text": "<@BOT> 收到，四项已落地",
+            "mentioned": {"at": True, "name": False,
+                          "context": False, "keyword": False,
+                          "addressed": True},
+        }
+        self.assertIsNone(qq_adapter.claim_placeholder_target(
+            {"items": [ack_item]}))
+        ask_item = dict(ack_item, external_id="M3",
+                        text="<@BOT> 云桥为什么慢？")
+        self.assertIsNotNone(qq_adapter.claim_placeholder_target(
+            {"items": [ask_item]}))
+
+
+class TestKeywordCommands(KeywordCase):
+    def test_parse_and_status_text_remaining(self):
+        self.assertEqual(
+            inbound_mod.parse_slash_command(
+                "@小平安 /keywords", bot_names=("小平安",)),
+            inbound_mod.COMMAND_KEYWORDS)
+        state = self.state()
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划"], source="project", now=1000.0,
+            bot_names=("小平安",))
+        text = keywords_mod.keyword_status_text(
+            state, bot_names=("小平安",), now=1000.0 + DAY)
+        self.assertIn("永驻", text)
+        self.assertIn("星尘计划", text)
+        self.assertIn("剩余 6 天", text)
+
+    def test_cli_add_and_list_without_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "state.json")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = qq_adapter.main([
+                    "--keyword-state-path", path,
+                    "--keyword-add-temp", "星尘计划",
+                    "--keyword-source", "project"])
+            self.assertEqual(code, 0)
+            self.assertIn("星尘计划", out.getvalue())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = qq_adapter.main([
+                    "--keyword-state-path", path, "--keywords"])
+            self.assertEqual(code, 0)
+            body = json.loads(out.getvalue())
+            self.assertEqual(body["temp_count"], 1)
+            self.assertAlmostEqual(
+                body["temp"][0]["remaining_days"], 7.0, delta=0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()

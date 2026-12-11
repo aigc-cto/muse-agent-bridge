@@ -370,3 +370,14 @@ python3 -m unittest discover -s tests
 `tests/test_qq_adapter.py` covers intake mapping, classification, the
 rate limiter, payload shaping, and the gateway's op handling (Hello /
 READY / heartbeat / dispatch / invalid-session) with a fake socket.
+
+## 被动 keyword 库（主仓 v1.0.14 / 云桥 v2.0.5，涛爸 2026-12-11 定）
+
+无 @、无名字（无头）消息的上下文识别走两层 keyword，`bridge_core/keywords.py`：
+
+- **永驻层**：身份/称呼/头衔/职业/专业/项目核心词，人工维护、每 bot 独立。来源叠加：bot 名 + 环境变量 `QQ_BRIDGE_KEYWORDS_PERMANENT`（逗号分隔）+ 可选文件 `QQ_BRIDGE_KEYWORDS_FILE`（JSON `{"permanent":[...]}` 或逐行）+ state `keyword_permanent`（CLI `--keyword-add-permanent` / 云 API `POST /v1/keywords/permanent` 写入）。小平安 profile 仅当 bot 名含「小平安」时启用（小平安、平安、技术总监、CTO、W3、云桥、桥、织梦、画布、寻址、mesh、claim、fence、QQ bot、QQ机器人、技术群、网关、队列、认领、占位、引用消息、关键词）；其他 bot 不继承，必须按自己的身份/职业/专业/项目细节建库。
+- **临时层**：自我拓展产生，存 state `keyword_temp`（来源/创建时间/过期时间/命中计数/权重）。初始生命周期一周（`expires_at = created_at + 7 天`）；**无头消息每命中一次 `expires_at` 加时 48 小时**（不重置为一周）；到期未再命中自动删除（入站与 claim 时清理）。只有无头命中加时，@ /名字消息里出现不加时。容量默认 200（`QQ_BRIDGE_KEYWORD_TEMP_CAPACITY`），溢出淘汰低权重/少命中/最旧。
+- **自我拓展**：回复成功后网关从回复正文+原消息自动提取候选词（引号短语、版本号、技术 token、团队人名、模块/系统/故障类短语）入临时层；agent 也可显式写：CLI `--keyword-add-temp 词 --source 来源` / 云 API `POST /v1/keywords/temp`。拓展只进临时层，永驻层不自动改。单字/通用词/凭证类词（token/secret/密码/验证码等）永不入库。
+- **触发**：无头消息含永驻或临时 keyword → verdict 记 `keyword=True` + `keyword_hits`（词/层级），唤醒 agent 读上下文评估：相关才 @对方回，无关关账 `keyword-irrelevant` 不回。keyword 只触发阅读评估，不等于必须回复（涛爸三步口径）。明确对别人说（@ 他人、他人名字呼格、第三人称转交）即使含 keyword 也不触发。keyword-only 不发占位。
+- **防误触发**：临时词权重低于永驻；agent 判定无关累计降权，连续 3 次无关自动移除（`--done ... keyword-irrelevant` / 云 API done 自动反馈，也可 `--keyword-feedback 词 relevant|irrelevant` / `POST /v1/keywords/feedback`）。
+- **可观测**：`@bot /keywords`（群须 @、私聊直达）显示永驻数、临时数、每个临时词剩余时长与最近命中；`/status` 带两层计数；CLI `--keywords`、云 API `GET /v1/keywords?bot=<slug>`、health 带 keyword 计数。

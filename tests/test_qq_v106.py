@@ -134,7 +134,7 @@ class TestFullEnqueue(unittest.TestCase):
         self.assertEqual(item["done_reason"], "context-only")
         self.assertIsNone(item["replied_at"])
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": False, "context": False, "addressed": False})
+                         {"at": False, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": False})
 
     def test_third_person_name_is_context_only(self):
         state = _fresh_state()
@@ -144,7 +144,7 @@ class TestFullEnqueue(unittest.TestCase):
         self.assertEqual(item["status"], "done")
         self.assertEqual(item["done_reason"], "context-only")
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": False, "context": False, "addressed": False})
+                         {"at": False, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": False})
 
     def test_name_addressed_stays_pending(self):
         state = _fresh_state()
@@ -153,7 +153,7 @@ class TestFullEnqueue(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": True, "context": False, "addressed": True})
+                         {"at": False, "name": True, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_at_stays_pending_with_verdict(self):
         state = _fresh_state()
@@ -163,7 +163,7 @@ class TestFullEnqueue(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["mentioned"],
-                         {"at": True, "name": False, "context": False, "addressed": True})
+                         {"at": True, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_claim_skips_context_only_items(self):
         # Chatter first, addressed second: the claim must take only
@@ -205,7 +205,7 @@ class TestFullEnqueue(unittest.TestCase):
         item = qq_adapter.ingest_group_at(
             state, _group_data(content="hello @bot"))
         self.assertEqual(item["mentioned"],
-                         {"at": True, "name": False, "context": False, "addressed": True})
+                         {"at": True, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_c2c_records_mentioned_addressed(self):
         state = _fresh_state()
@@ -218,7 +218,7 @@ class TestFullEnqueue(unittest.TestCase):
         }
         item = qq_adapter.ingest_c2c(state, data)
         self.assertEqual(item["mentioned"],
-                         {"at": False, "name": False, "context": False, "addressed": True})
+                         {"at": False, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_payload_carries_mentioned(self):
         state = _fresh_state()
@@ -227,7 +227,7 @@ class TestFullEnqueue(unittest.TestCase):
         batch = queue_core.claim_batch(state, platform="qq")
         payload = qq_adapter.build_payload(state, batch)
         self.assertEqual(payload["items"][0]["mentioned"],
-                         {"at": False, "name": True, "context": False, "addressed": True})
+                         {"at": False, "name": True, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
     def test_payload_defaults_mentioned_for_legacy_items(self):
         # Items queued before v1.0.6 carry no field; a claimed item
@@ -236,7 +236,7 @@ class TestFullEnqueue(unittest.TestCase):
         item = {"external_id": "M1", "platform": "qq"}
         view = qq_adapter._payload_item(state, item, set())
         self.assertEqual(view["mentioned"],
-                         {"at": True, "name": False, "context": False, "addressed": True})
+                         {"at": True, "name": False, "context": False, "keyword": False, "keyword_hits": [], "addressed": True})
 
 
 class TestSendMention(unittest.TestCase):

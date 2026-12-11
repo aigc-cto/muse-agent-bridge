@@ -163,12 +163,14 @@ COMMAND_STATUS = "status"
 COMMAND_PUSH_HERE = "push_here"
 COMMAND_PUSH_OFF = "push_off"
 COMMAND_PUSH_STATUS = "push_status"
+COMMAND_KEYWORDS = "keywords"
 
 _COMMANDS = {
     "/status": COMMAND_STATUS,
     "/push here": COMMAND_PUSH_HERE,
     "/push off": COMMAND_PUSH_OFF,
     "/push status": COMMAND_PUSH_STATUS,
+    "/keywords": COMMAND_KEYWORDS,
 }
 
 _LEADING_MARKER_RE = re.compile(r"^\s*<@!?[^>]+>\s*")
@@ -184,7 +186,7 @@ def parse_slash_command(
     Accepts the forms a group @ actually arrives in: a leading
     ``<@member_openid>`` marker, a hand-typed ``@小平安 /status``
     (full-width ＠ and a space after @ included), or a bare command
-    (private chat).  Only the four exact commands match — anything
+    (private chat).  Only the exact commands match — anything
     else is ordinary conversation for the agent, never swallowed.
     """
     stripped = (text or "").strip()
