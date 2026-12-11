@@ -45,7 +45,7 @@ Claim discipline (the rules that keep wake turns from double-answering):
   close must cite evidence, stored as ``done_evidence`` (kept
   separate from the optional ``done_reason`` context).
 - Stale recycle applies only to unreplied ``claimed`` items older than
-  the TTL (default 1800s): a wake turn that died before sending must
+  the TTL (default 120s lease): a wake turn that died before sending must
   not block the queue forever, but a slow turn is never raced by a
   second claim. After a recycle the old batch token no longer matches,
   so the stale turn's late transition calls are all rejected.
@@ -79,14 +79,14 @@ import secrets
 import time
 
 DEFAULT_BATCH_SIZE = 5
-DEFAULT_STALE_TTL = 1800.0
+DEFAULT_STALE_TTL = 120.0
 
 #: Seconds after ``mark_sending`` before an unreconciled ``sending``
 #: item is moved to quarantine (v4). Quarantine frees the lane; it
 #: is NOT a recycle — the item is never re-claimed or re-sent, and
 #: only an operator transition (evidence close or confirmed
 #: send-failed) moves it again.
-SENDING_RECONCILE_SECONDS = 600.0
+SENDING_RECONCILE_SECONDS = 60.0
 
 #: Automatic resends after a definitive rejection, per claim
 #: lifecycle (v4, Xizai reinforcement): at most one. A second

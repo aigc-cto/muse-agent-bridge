@@ -506,7 +506,9 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(item["status"], queue_core.PENDING)
         self.assertEqual(item["claim_token"], token)
         # And with only the replied item left pending, nothing claims.
-        self.assertIsNone(queue_core.claim_batch(state, platform="telegram", now=3000.0))
+        # Within the 120s claimed lease the other lane stays held;
+        # only the replied item is pending and it never claims.
+        self.assertIsNone(queue_core.claim_batch(state, platform="telegram", now=2050.0))
 
     def test_f2_done_from_sending_requires_evidence_without_reply_record(self):
         """F2 (evidence rule): closing a 'sending' item with no reply

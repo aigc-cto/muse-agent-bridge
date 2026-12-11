@@ -1,0 +1,124 @@
+"""Latency fixes (涛爸 2026-12-11): lease/quarantine shortening,
+token cache, name-glued addressing, quote capture, claim
+placeholder marking. No network or credentials."""
+import time
+import unittest
+from unittest import mock
+
+from bridge_core import qq as qq_adapter
+from bridge_core import queue as queue_core
+
+
+class TestNameGlue(unittest.TestCase):
+    def test_glued_name_first_person_task(self):
+        self.assertTrue(qq_adapter.name_addresses_bot(
+            "小平安我继续测试", names=("小平安",)))
+        self.assertTrue(qq_adapter.name_addresses_bot(
+            "小平安我问你个事", names=("小平安",)))
+
+    def test_third_person_statements_stay_quiet(self):
+        self.assertFalse(qq_adapter.name_addresses_bot(
+            "小平安要去开会", names=("小平安",)))
+        self.assertFalse(qq_adapter.name_addresses_bot(
+            "小平安我觉得他不错", names=("小平安",)))
+        self.assertFalse(qq_adapter.name_addresses_bot(
+            "小平安还没回", names=("小平安",)))
+
+    def test_question_still_matches(self):
+        self.assertTrue(qq_adapter.name_addresses_bot(
+            "曦仔需要我协助什么？", names=("曦仔",)))
+
+
+class TestLeaseAndQuarantine(unittest.TestCase):
+    def test_constants(self):
+        self.assertEqual(queue_core.DEFAULT_STALE_TTL, 120.0)
+        self.assertEqual(queue_core.SENDING_RECONCILE_SECONDS, 60.0)
+
+    def _state_with(self, status, **kw):
+        state = {"owner_id": "O", "group_id": "G", "queue": []}
+        item = queue_core.enqueue(
+            state, platform="qq", external_id="M1", chat_id="G",
+            chat_type="group", sender_id="U", sender_name="u",
+            is_bot=False, text="hi", date=None,
+            item_class=queue_core.CLASS_REQUEST, now=1000.0)
+        item["status"] = status
+        item.update(kw)
+        return state, item
+
+    def test_claimed_lease_recycles_after_120s(self):
+        state, item = self._state_with(
+            "claimed", claimed_at=1000.0, claim_token="t1",
+            ever_claimed=True)
+        batch = queue_core.claim_batch(
+            state, platform="qq", now=1000.0 + 121)
+        self.assertIsNotNone(batch)
+        self.assertNotEqual(batch["claim_token"], "t1")
+
+    def test_sending_quarantines_after_60s_not_resent(self):
+        state, item = self._state_with(
+            "sending", sending_at=1000.0,
+            sending_deadline=1000.0 + 60, claim_token="t1")
+        moved = queue_core.quarantine_overdue(state, now=1000.0 + 61)
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(item["status"], "quarantined")
+        # Lane freed, item itself never re-claimed.
+        self.assertIsNone(queue_core.claim_batch(
+            state, platform="qq", now=1000.0 + 62))
+
+
+class TestTokenCache(unittest.TestCase):
+    def test_cached_until_near_expiry(self):
+        qq_adapter._TOKEN_CACHE.clear()
+        calls = []
+
+        def fake(app_id, secret):
+            calls.append(app_id)
+            return "tok-%d" % len(calls), 7200
+
+        with mock.patch.object(qq_adapter, "get_access_token", fake):
+            a = qq_adapter.cached_access_token("app1", "s")
+            b = qq_adapter.cached_access_token("app1", "s")
+            self.assertEqual(a, b)
+            self.assertEqual(len(calls), 1)
+            c = qq_adapter.cached_access_token("app1", "s", force=True)
+            self.assertNotEqual(a, c)
+            self.assertEqual(len(calls), 2)
+
+
+class TestQuoteCapture(unittest.TestCase):
+    def test_reference_field_captured(self):
+        item = {}
+        qq_adapter._attach_quote(item, {
+            "id": "M2", "content": "你这个回复时回我哪一个？",
+            "message_reference": {"message_id": "M1",
+                                  "content": "我继续测试"}})
+        self.assertEqual(item["quote"]["message_id"], "M1")
+        self.assertEqual(item["quote"]["content"], "我继续测试")
+        self.assertIn("message_reference", item["raw_field_names"])
+
+    def test_no_reference_no_quote_but_field_names(self):
+        item = {}
+        qq_adapter._attach_quote(item, {"id": "M2", "content": "hi"})
+        self.assertNotIn("quote", item)
+        self.assertEqual(item["raw_field_names"], ["content", "id"])
+
+
+class TestClaimPlaceholder(unittest.TestCase):
+    def test_marked_once(self):
+        item = {"chat_type": "group", "chat_id": "G",
+                "mentioned": {"addressed": True}}
+        batch = {"items": [item]}
+        target = qq_adapter.claim_placeholder_target(batch)
+        self.assertEqual(target[0], "group")
+        self.assertEqual(target[1], "G")
+        self.assertTrue(item["placeholder_sent_at"])
+        self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
+
+    def test_not_addressed_skipped(self):
+        batch = {"items": [{"chat_type": "group", "chat_id": "G",
+                            "mentioned": {"addressed": False}}]}
+        self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
+
+
+if __name__ == "__main__":
+    unittest.main()

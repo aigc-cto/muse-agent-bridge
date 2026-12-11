@@ -69,6 +69,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -247,6 +248,27 @@ def get_access_token(app_id: str, secret: str) -> tuple[str, int]:
     if not token:
         raise QQError(f"token call failed: {json.dumps(result)[:300]}")
     return token, int(result.get("expires_in") or 7200)
+
+
+# Access-token cache (latency fix): one token per AppID, refreshed
+# 300s before expires_in runs out, instead of a fresh token exchange
+# on every reply/placeholder/command send. The token value is never
+# logged or persisted; it lives only in this process's memory.
+_TOKEN_CACHE: dict = {}
+_TOKEN_CACHE_LOCK = threading.Lock()
+
+
+def cached_access_token(app_id: str, secret: str, *,
+                        force: bool = False) -> str:
+    now = time.time()
+    with _TOKEN_CACHE_LOCK:
+        entry = _TOKEN_CACHE.get(app_id)
+        if not force and entry and entry[1] > now:
+            return entry[0]
+        token, expires_in = get_access_token(app_id, secret)
+        ttl = max(60.0, float(expires_in) - 300.0)
+        _TOKEN_CACHE[app_id] = (token, now + ttl)
+        return token
 
 
 def get_gateway_url(access_token: str) -> str:
@@ -759,7 +781,7 @@ class AttachmentDownloader:
         if self._token and now - self._token_at < 3600:
             return self._token
         try:
-            token, _expires = get_access_token(self.app_id, self.secret)
+            token = cached_access_token(self.app_id, self.secret)
             self._token, self._token_at = token, now
         except QQError:
             self._token = None
@@ -1107,7 +1129,7 @@ def _send_command_reply(inbound, text: str, app_id: str, secret: str,
     if not limiter.allow(scope, "passive"):
         return {"ok": False, "stage": "rate_limited"}
     try:
-        access_token, _expires = get_access_token(app_id, secret)
+        access_token = cached_access_token(app_id, secret)
         if scope == "group":
             mentions = (
                 [inbound.user_id]
@@ -1188,7 +1210,7 @@ def send_to_push_subscribers(store, text: str, app_id: str, secret: str,
             continue
         try:
             if access_token is None:
-                access_token, _expires = get_access_token(app_id, secret)
+                access_token = cached_access_token(app_id, secret)
             if scope == "group":
                 result = send_group_message(access_token, chat_id, text)
             else:
@@ -1249,6 +1271,52 @@ def _ensure_adapter_state(state: dict) -> dict:
     return state
 
 
+_QUOTE_KEYS = (
+    "message_reference", "reference", "quote", "quoted_message",
+    "reply_to", "reply_to_message", "referenced_message",
+)
+
+
+def _quote_capture(data: dict) -> dict | None:
+    """Capture a quoted/referenced message if the QQ dispatch
+    carries one (涛爸 2026-12-11: 能否读到引用聊天记录内容）.
+
+    Records the raw top-level field NAMES on every item (names
+    only, never credentials) so the live event shape is auditable;
+    if a reference-shaped field is present, its id/content/sender
+    are lifted into ``quote`` for the agent payload. Absence of
+    any such field in live dispatches = QQ Bot API does not
+    deliver quoted content to bots (report that, do not guess).
+    """
+    if not isinstance(data, dict):
+        return None
+    for key in _QUOTE_KEYS:
+        value = data.get(key)
+        if isinstance(value, dict) and value:
+            return {
+                "field": key,
+                "message_id": str(value.get("message_id")
+                                  or value.get("id") or ""),
+                "content": str(value.get("content")
+                               or value.get("text") or ""),
+                "sender_id": str(value.get("sender_id")
+                                 or value.get("author_id") or ""),
+            }
+        if isinstance(value, str) and value:
+            return {"field": key, "message_id": value,
+                    "content": "", "sender_id": ""}
+    return None
+
+
+def _attach_quote(item, data: dict) -> None:
+    if item is None or not isinstance(data, dict):
+        return
+    item["raw_field_names"] = sorted(str(k) for k in data.keys())
+    quote = _quote_capture(data)
+    if quote is not None:
+        item["quote"] = quote
+
+
 def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
                     mentioned_bot: bool = True,
                     images: list | None = None,
@@ -1293,6 +1361,7 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
         item_class=item_class, now=now,
     )
     _attach_images(item, images)
+    _attach_quote(item, data)
     if item is not None:
         if mentioned is None:
             mentioned = {
@@ -1382,12 +1451,10 @@ _NAME_QUESTION_WINDOW = 12
 _NAME_TASK_VERBS = (
     "帮", "做", "修", "改", "查", "发", "报", "看", "处理", "升级",
     "测试", "确认", "回答", "回复", "解决", "弄", "写", "先", "把",
-    # v1.0.9: 「需要/要」 — 「曦仔需要我协助什么？」.
-    # Trade-off, same class as the existing 「先」: a bare statement
-    # such as 「小平安要去开会」 now wakes too. Accepted per the
-    # loosening direction (涛爸 2026-12-11: 自然人说话优先认出来）;
-    # tighten again if it misfires in practice.
-    "需要", "要",
+    # NOTE: bare 「需要/要」 are deliberately NOT task verbs: a
+    # third-person statement 「小平安要去开会」 must not wake the
+    # bot. 「曦仔需要我协助什么？」 still matches via the question
+    # word 「什么」.
 )
 
 
@@ -1469,6 +1536,22 @@ def name_addresses_bot(content: str, names=None) -> bool:
             # Task: a task verb right after the name.
             if any(stripped.startswith(verb) for verb in _NAME_TASK_VERBS):
                 return True
+            # Name glued to the sentence (latency/name fix,
+            # 涛爸 2026-12-11「小平安我继续测试」漏认): name at the
+            # very start, immediately followed by first person
+            # 「我/我们」 plus a task/question cue in the next few
+            # characters is a vocative with no separator. A bare
+            # statement about the bot （「小平安我觉得他不错」,
+            # 「小平安要去开会」) has no such cue and stays
+            # third-person.
+            if idx == 0 and (stripped.startswith("我")
+                             or stripped.startswith("我们")):
+                window = stripped[:10]
+                cues = _NAME_TASK_VERBS + (
+                    "继续", "问", "说", "来", "找", "告诉", "通知")
+                if any(cue in window for cue in cues) or any(
+                        word in window for word in _NAME_QUESTION_WORDS):
+                    return True
     return False
 
 
@@ -1900,6 +1983,7 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
         item_class=queue_core.CLASS_REQUEST, now=now,
     )
     _attach_images(item, images)
+    _attach_quote(item, data)
     if item is not None:
         # A DM is addressed to the bot by definition (no @ possible
         # in private chat); record the name check for the record.
@@ -1947,6 +2031,11 @@ def _payload_item(state: dict, item: dict, expired_ids: set) -> dict:
         # (never the bytes). Empty for text-only items and for items
         # queued before v1.0.5.
         "images": item.get("images") or [],
+        # Quoted-message capture (None/absent when the QQ
+        # dispatch carried no reference field) + raw
+        # dispatch field names for shape audit.
+        "quote": item.get("quote"),
+        "raw_field_names": item.get("raw_field_names") or [],
     }
     if item.get("chat_type") == "group":
         context = [
@@ -2087,7 +2176,7 @@ class QQGateway:
     # -- connection setup -------------------------------------------------
 
     def _refresh_token(self) -> None:
-        self.access_token, _expires = get_access_token(self.app_id, self.secret)
+        self.access_token = cached_access_token(self.app_id, self.secret)
 
     def _fetch_gateway(self) -> None:
         assert self.access_token is not None
@@ -2884,7 +2973,7 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
         sender_id = item.get("sender_id")
     # Fence is in. The send itself is outside the transaction (network).
     try:
-        access_token, _expires = get_access_token(app_id, secret)
+        access_token = cached_access_token(app_id, secret)
         if scope == "group":
             # Reply to whoever asked: @ the sender so they see the
             # reply (涛爸 2026-12-11 03:57). Skip the marker when the
@@ -2951,7 +3040,7 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
             return {"ok": False, "stage": "stale"}
     # Fence is in. Upload + send are outside the transaction (network).
     try:
-        access_token, _expires = get_access_token(app_id, secret)
+        access_token = cached_access_token(app_id, secret)
         file_info = upload_file(
             access_token, chat_id, scope == "group", image_path,
         )
@@ -2978,6 +3067,81 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
         )
         return {"ok": False, "stage": "unknown"}
     return {"ok": True, "message_id": message_id}
+
+
+
+
+def send_placeholder(chat_type: str, chat_id: str, text: str,
+                     app_id: str, secret: str,
+                     limiter=None) -> dict:
+    """Send a short placeholder proactively, without touching the
+    queue. Best effort: failure returns {"ok": False} and the full
+    reply still comes via reply_cycle. Never claims."""
+    if not text or chat_type not in ("group", "c2c") or not chat_id:
+        return {"ok": False, "stage": "input"}
+    limiter = limiter or RateLimiter()
+    scope = "group" if chat_type == "group" else "c2c"
+    if not limiter.allow(scope, "proactive"):
+        return {"ok": False, "stage": "rate_limited"}
+    try:
+        access_token = cached_access_token(app_id, secret)
+        if scope == "group":
+            result = send_group_message(access_token, chat_id, text)
+        else:
+            result = send_c2c_message(access_token, chat_id, text)
+    except QQError as exc:
+        print(f"[qq] placeholder send failed: {exc}", file=sys.stderr)
+        return {"ok": False, "stage": "unknown"}
+    message_id = result.get("id")
+    if not message_id:
+        return {"ok": False, "stage": "unknown"}
+    return {"ok": True, "message_id": message_id}
+
+
+PLACEHOLDER_TEXT = "收到，正在处理…"
+
+
+def claim_placeholder_target(batch: dict):
+    """Decide + mark the claim-time placeholder (latency fix).
+
+    Called inside the claim transaction: if the batch holds an
+    addressed item that has not had a placeholder yet, mark it
+    ``placeholder_sent_at`` (so a lease-recycle re-claim never
+    double-posts) and return (chat_type, chat_id, text). The
+    actual send happens after the transaction commits, in a
+    thread, and its failure never blocks the real reply.
+    """
+    for item in (batch or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        mentioned = item.get("mentioned")
+        if isinstance(mentioned, dict) and not mentioned.get("addressed"):
+            continue
+        if item.get("placeholder_sent_at"):
+            continue
+        item["placeholder_sent_at"] = time.time()
+        chat_type = "group" if item.get("chat_type") == "group" else "c2c"
+        return chat_type, str(item.get("chat_id") or ""), PLACEHOLDER_TEXT
+    return None
+
+
+def spawn_claim_placeholder(target, app_id: str, secret: str,
+                            limiter=None) -> None:
+    """Fire the claim placeholder in a daemon thread (best effort)."""
+    if not target or not target[1]:
+        return
+    chat_type, chat_id, text = target
+
+    def _send():
+        try:
+            send_placeholder(chat_type, chat_id, text,
+                             app_id, secret, limiter=limiter)
+        except Exception as exc:  # never block the real reply
+            print(f"[qq] claim placeholder failed: {exc!r}",
+                  file=sys.stderr)
+
+    threading.Thread(target=_send, name="qq-claim-placeholder",
+                     daemon=True).start()
 
 
 # --------------------------------------------------------------------------
@@ -3067,7 +3231,7 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({"ok": False, "stage": "rate_limited"})
             return 1
         try:
-            access_token, _expires = get_access_token(app_id, secret)
+            access_token = cached_access_token(app_id, secret)
             file_info = upload_file(
                 access_token, user_openid, False, image_path)
             result = send_c2c_image(
