@@ -219,6 +219,7 @@ def main(argv=None):
     sub.add_parser("health")
     p = sub.add_parser("claim")
     p.add_argument("--batch-size", type=int, default=5)
+    sub.add_parser("renew")  # stdin JSON {external_ids, claim_token}
     p = sub.add_parser("reply-cycle")
     p.add_argument("external_id")
     p.add_argument("claim_token")
@@ -251,6 +252,13 @@ def main(argv=None):
     elif args.cmd == "claim":
         result = call("POST", "/v1/claim",
                       {"bot": BOT, "batch_size": args.batch_size})
+    elif args.cmd == "renew":
+        # Claim token via stdin, never argv (visible in ps).
+        req = json.loads(sys.stdin.read() or "{}")
+        result = call("POST", "/v1/renew", {
+            "bot": BOT, "external_ids": req.get("external_ids") or [],
+            "claim_token": req.get("claim_token"),
+        })
     elif args.cmd == "reply-cycle":
         result = call("POST", "/v1/reply-cycle", {
             "bot": BOT, "external_id": args.external_id,

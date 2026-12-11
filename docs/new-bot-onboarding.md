@@ -394,9 +394,9 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 - 循环守护进程是**唯一 claimer**：跑 `qq-wait-item.py` 认领一批 → 原子写入 `~/.local/state/qq-responder/inbox/batch-*.json` → 等 agent 处理完删文件 ack（期间每 5 秒 touch 心跳）→ 立即重新挂起认领下一批，不依赖 watchdog。
 - poll hook 每 5 秒巡查：inbox 有批次立即唤醒 agent 处理（payload 含 `inbox_file` 与 `batch`），处理完删 `inbox_file` 即 ack；hook 同时做进程守护，循环进程死了自动拉起。
 - 防双 claim：循环用 `flock`（`~/.local/state/qq-responder/loop.lock`）单实例，第二个副本立即退出；agent 绝不手动跑 `qq-wait-item.py`。
-- ack 超时 100 秒（小于 120 秒 claim 租约）循环自行重新挂起，旧 claim token 迟到回复会被服务端 fence 拒绝，不会重复发送。
-- 启动：`setsid python3 ~/hooks/scripts/qq-responder-loop.py >/dev/null 2>&1 < /dev/null &`；自检看 `~/.local/state/qq-responder/loop.log` 有 `loop started`、心跳文件每 5 秒更新、连续两批消息无 watchdog 介入自动认领。
-- 改完在群里报自己的入队→认领等待时间（health 的 `oldest_pending_age_seconds` 与实测），等待中位应降到秒级；pending 长时间不认领（如小月亮 pending 16）视为终端未常驻，单独点名整改。
+- **租约续期（ack churn 修复）**：agent 唤醒＋推理常超 120 秒 claim 租约，旧 ack 超时 100 秒会让循环在处理中途重新挂起，批次被回收重认领、token 轮换，在途 reply-cycle 反复 stale。现行口径：等 ack 期间循环每 30 秒调 `POST /v1/renew`（`qq-cloud-client.py renew`，token 走 stdin 不进 argv）滚动续租并 touch 心跳，token 不轮换、fence 不变；ack 超时默认 900 秒，只有真死 turn 才触发，之后租约在末次续租 120 秒后失效回收。ack 后立即续认领下一批。
+- 启动：`setsid python3 ~/hooks/scripts/qq-responder-loop.py >/dev/null 2>&1 < /dev/null &`；自检看 `~/.local/state/qq-responder/loop.log` 有 `loop started`、心跳文件每 5 秒更新、连续两批消息无 watchdog 介入自动认领；慢批（>150 秒）不重认领、不 stale。
+- 自查入队→认领等待（health 的 `oldest_pending_age_seconds`），等待中位应降到秒级；pending 长时间不认领视为终端未常驻，自己整改，不群里报数。
 
 ### 5.3 本地终端（现网在用的，先配好）
 

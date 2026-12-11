@@ -444,6 +444,40 @@ def claim_batch(
     return {"claim_token": token, "items": batch}
 
 
+def renew_claim(
+    state: dict, platform: str, external_ids, token, *,
+    now: float | None = None,
+) -> int:
+    """Roll the lease of claimed items the caller still owns.
+
+    The resident terminal renews every ~30s while its agent is
+    still processing a batch, so a slow wake turn (agent wake +
+    reasoning routinely exceeds the 120s lease) is never recycled
+    mid-flight and re-claimed with a rotated token — that churn
+    made the in-flight turn's reply-cycle fail stale. Only
+    ``claimed``, unreplied items whose claim token still matches
+    are renewed; the token itself never changes, so fence
+    discipline is untouched: a stale turn still matches nothing.
+    Returns how many items were renewed.
+    """
+    if token is None:
+        return 0
+    now = _now(now)
+    wanted = {str(e) for e in (external_ids or [])}
+    renewed = 0
+    for item in state["queue"]:
+        if (
+            item["platform"] == platform
+            and str(item["external_id"]) in wanted
+            and item["status"] == CLAIMED
+            and item["replied_at"] is None
+            and item["claim_token"] == token
+        ):
+            item["claimed_at"] = now
+            renewed += 1
+    return renewed
+
+
 def _owned_item(
     state: dict, platform: str, external_id, token, statuses
 ) -> dict | None:
