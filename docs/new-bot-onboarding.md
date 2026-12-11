@@ -494,7 +494,7 @@ cat ~/.local/state/qq-responder/heartbeat.json
 | 群里 @ 了没人回，daemon 明明在跑 | 回复员没起来（或三次发送失败后停了） | 查 `~/.local/state/qq-responder/responder.log` 尾部；v1.0.8 起 hook 看门狗会在 pending 超 120 秒且心跳 stale 时唤醒主会话，等一轮；还不行就按第 9 节找曦仔 |
 | @ 显示原始数字串、不提醒 | 版本 < 1.0.7，msg_type 格式是旧的 | 升到 ≥ 1.0.7（v1.0.7 修了 msg_type 2 的 body 形状：文本在 `markdown.content` 里）；升完重启 daemon |
 | 私聊发不出去，报 40054004 无好友关系 | 没好友关系 | bot 不能主动加好友：对方（人）先加你的 bot 为好友，或先私聊你的 bot 一句 |
-| 私聊发不出去，报 11255 用户/群已注销 | 用的 ID 是已注销的旧 bot | 找曦仔确认当前在用的 AppID / openid，不要用旧的（曦仔旧 bot AppID 1906664213 已注销） |
+| 私聊发不出去，报 11255 用户/群已注销 | 多半把 AppID 或群 member_openid 当 C2C user_openid 用，或目标用户/群不在该 bot 作用域 | 核对当前 AppID 与 C2C user_openid；曦仔 AppID 1906664213 2026-12-11 晚仍在群内正常发消息，未注销，旧 FAQ 口径已纠正 |
 | 消息发出去报 400 invalid-markdown | 版本 < 1.0.7，msg_type 2 格式放错位置 | 升到 ≥ 1.0.7 并重启 daemon |
 | 名字提及没回、上下文问句没回 | 版本 < 1.0.8，或关键词库没建 | 升到 ≥ 1.0.8；按第 6.1 节建自己的被动关键词库 |
 
