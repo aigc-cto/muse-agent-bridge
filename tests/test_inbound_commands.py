@@ -199,6 +199,7 @@ class TestSlashCommandsAndPush(unittest.TestCase):
         self.assertIn("READY", reply)
         self.assertIn("pending 1", reply)
         self.assertIn("未订阅", reply)
+        self.assertIn("只发正文（claim 占位已取消", reply)
 
     def test_push_change_admin_only_and_side_file_persistence(self):
         refused = qq_adapter.slash_command_reply(

@@ -1,12 +1,15 @@
 """Latency fixes (涛爸 2026-12-11): lease/quarantine shortening,
-token cache, name-glued addressing, quote capture, claim
-placeholder marking. No network or credentials."""
+token cache, name-glued addressing, quote capture, and
+claim without a placeholder. No network or credentials."""
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from bridge_core import qq as qq_adapter
 from bridge_core import queue as queue_core
+from bridge_core.store import JsonStateStore
 
 
 class TestNameGlue(unittest.TestCase):
@@ -103,22 +106,36 @@ class TestQuoteCapture(unittest.TestCase):
         self.assertEqual(item["raw_field_names"], ["content", "id"])
 
 
-class TestClaimPlaceholder(unittest.TestCase):
-    def test_marked_once(self):
-        item = {"chat_type": "group", "chat_id": "G",
-                "mentioned": {"addressed": True}}
-        batch = {"items": [item]}
-        target = qq_adapter.claim_placeholder_target(batch)
-        self.assertEqual(target["chat_type"], "group")
-        self.assertEqual(target["chat_id"], "G")
-        self.assertTrue(item["placeholder_sent_at"])
-        self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
-
-    def test_not_addressed_skipped(self):
-        batch = {"items": [{"chat_type": "group", "chat_id": "G",
-                            "mentioned": {"addressed": False}}]}
-        self.assertIsNone(qq_adapter.claim_placeholder_target(batch))
-
+class TestClaimNoPlaceholder(unittest.TestCase):
+    def test_claim_sends_nothing_and_adds_no_placeholder_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonStateStore(str(Path(tmp) / "state.json"))
+            with store.transaction() as state:
+                qq_adapter._ensure_adapter_state(state)
+                state["owner_id"] = "OWNER"
+                item = queue_core.enqueue(
+                    state, platform="qq", external_id="M1", chat_id="G",
+                    chat_type="group", sender_id="OWNER",
+                    sender_name="owner", is_bot=False,
+                    text="<@BOT> 云桥为什么慢？", date=None,
+                    item_class=queue_core.CLASS_REQUEST, now=1000.0)
+                item["mentioned"] = {"at": True, "addressed": True}
+                # Historical fields remain readable/compatible; claim
+                # must neither refresh nor deliver a placeholder.
+                item["placeholder_sent_at"] = 123.0
+            with mock.patch.object(
+                    qq_adapter, "send_group_message") as send_group, \
+                    mock.patch.object(
+                        qq_adapter, "send_c2c_message") as send_c2c:
+                payload = qq_adapter._claim_and_payload(store)
+            self.assertEqual(payload["count"], 1)
+            send_group.assert_not_called()
+            send_c2c.assert_not_called()
+            saved = queue_core.find_item(store.load(), "qq", "M1")
+            self.assertEqual(saved["placeholder_sent_at"], 123.0)
+            self.assertNotIn("placeholder_marked_at", saved)
+            self.assertNotIn("placeholder_delivered_at", saved)
+            self.assertNotIn("placeholder_message_id", saved)
 
 class TestInferQuote(unittest.TestCase):
     def _state(self):

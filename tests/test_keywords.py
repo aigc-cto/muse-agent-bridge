@@ -235,29 +235,41 @@ class TestKeywordAddressing(KeywordCase):
             self.assertFalse(item["mentioned"]["keyword"], data)
             self.assertEqual(item["status"], "done", data)
 
-    def test_keyword_only_no_placeholder_ack_only_no_placeholder(self):
-        keyword_item = {
-            "external_id": "M1", "chat_type": "group",
-            "chat_id": GROUP, "text": "云桥又慢了",
-            "mentioned": {"at": False, "name": False,
-                          "context": False, "keyword": True,
-                          "addressed": True},
-        }
-        self.assertIsNone(qq_adapter.claim_placeholder_target(
-            {"items": [keyword_item]}))
-        ack_item = {
-            "external_id": "M2", "chat_type": "group",
-            "chat_id": GROUP, "text": "<@BOT> 收到，四项已落地",
-            "mentioned": {"at": True, "name": False,
-                          "context": False, "keyword": False,
-                          "addressed": True},
-        }
-        self.assertIsNone(qq_adapter.claim_placeholder_target(
-            {"items": [ack_item]}))
-        ask_item = dict(ack_item, external_id="M3",
-                        text="<@BOT> 云桥为什么慢？")
-        self.assertIsNotNone(qq_adapter.claim_placeholder_target(
-            {"items": [ask_item]}))
+    def test_no_claim_placeholder_for_keyword_ack_or_ask(self):
+        cases = [
+            ("M1", "云桥又慢了", {
+                "at": False, "name": False, "context": False,
+                "keyword": True, "addressed": True}),
+            ("M2", "<@BOT> 收到，四项已落地", {
+                "at": True, "name": False, "context": False,
+                "keyword": False, "addressed": True}),
+            ("M3", "<@BOT> 云桥为什么慢？", {
+                "at": True, "name": False, "context": False,
+                "keyword": False, "addressed": True}),
+        ]
+        for external_id, text, mentioned in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = JsonStateStore(str(Path(tmp) / "state.json"))
+                with store.transaction() as state:
+                    qq_adapter._ensure_adapter_state(state)
+                    state["owner_id"] = OWNER
+                    item = queue_core.enqueue(
+                        state, platform="qq", external_id=external_id,
+                        chat_id=GROUP, chat_type="group",
+                        sender_id=OWNER, sender_name="owner",
+                        is_bot=False, text=text, date=None,
+                        item_class=queue_core.CLASS_REQUEST,
+                        now=1000.0)
+                    item["mentioned"] = mentioned
+                with mock.patch.object(
+                        qq_adapter, "send_group_message") as send_group:
+                    payload = qq_adapter._claim_and_payload(store)
+                self.assertEqual(payload["count"], 1, external_id)
+                send_group.assert_not_called()
+                saved = queue_core.find_item(
+                    store.load(), "qq", external_id)
+                self.assertNotIn("placeholder_sent_at", saved)
+                self.assertNotIn("placeholder_marked_at", saved)
 
 
 class TestHeadlessOwnerOnly(KeywordCase):
@@ -336,39 +348,7 @@ class TestHeadlessOwnerOnly(KeywordCase):
 class TestReplyReferenceLabel(KeywordCase):
     """Replies @ the sender and identify the original message."""
 
-    def test_placeholder_and_body_use_same_label(self):
-        item = {
-            "external_id": "M1", "chat_type": "group",
-            "chat_id": GROUP, "sender_id": OTHER,
-            "text": "<@BOT_MEMBER> 云桥为什么慢？",
-            "mentioned": {"at": True, "name": False,
-                          "context": False, "keyword": False,
-                          "addressed": True},
-        }
-        target = qq_adapter.claim_placeholder_target({"items": [item]})
-        self.assertEqual(target["sender_id"], OTHER)
-        self.assertEqual(
-            target["text"],
-            "回你上一条「云桥为什么慢？」：收到，正在处理…")
-
-        class FakeThread:
-            def __init__(self, target, name=None, daemon=None):
-                self.target = target
-            def start(self):
-                self.target()
-        with mock.patch.object(qq_adapter.threading, "Thread",
-                               FakeThread), \
-                mock.patch.object(
-                    qq_adapter, "send_placeholder",
-                    return_value={"ok": True,
-                                  "message_id": "PH1"}) as send_ph:
-            qq_adapter.spawn_claim_placeholder(
-                target, "1906664369", "x")
-        self.assertEqual(send_ph.call_args.kwargs["mentions"], [OTHER])
-        self.assertEqual(
-            send_ph.call_args[0][2],
-            "回你上一条「云桥为什么慢？」：收到，正在处理…")
-
+    def test_body_uses_reply_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = JsonStateStore(str(Path(tmp) / "state.json"))
             with store.transaction() as state:

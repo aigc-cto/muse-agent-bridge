@@ -253,7 +253,7 @@ def get_access_token(app_id: str, secret: str) -> tuple[str, int]:
 
 # Access-token cache (latency fix): one token per AppID, refreshed
 # 300s before expires_in runs out, instead of a fresh token exchange
-# on every reply/placeholder/command send. The token value is never
+# on every reply/command send. The token value is never
 # logged or persisted; it lives only in this process's memory.
 _TOKEN_CACHE: dict = {}
 _TOKEN_CACHE_LOCK = threading.Lock()
@@ -417,8 +417,7 @@ def _with_mentions(content: str, mentions) -> str:
 def _reply_reference_snippet(item: dict | None) -> str:
     """Short, readable key fragment of the message being replied to.
 
-    The send layer prefixes every fenced reply (and its claim-time
-    placeholder) with ``回你上一条「…」：`` so a reply can never be
+    The send layer prefixes every fenced reply with ``回你上一条「…」：`` so a reply can never be
     mistaken for an answer to a different message （涛爸 2026-12-11:
     「你这个回复时回我哪一个？」).  Structured @ markers and a
     leading hand-typed @ of this bot are addressing evidence, not
@@ -1052,7 +1051,6 @@ class RateLimiter:
             return True
 
 
-
 # --------------------------------------------------------------------------
 # Slash commands + proactive-push subscriptions (MuseConnect-inspired)
 #
@@ -1158,6 +1156,7 @@ def bridge_status_text(state: dict, *, ready: bool = False,
         f"桥状态：版本 {local_version()}，网关 {'READY' if ready else '未确认 READY'}",
         "队列：pending {pending}，claimed {claimed}，"
         "sending {sending}，quarantined {quarantined}".format(**counts),
+        "回复：只发正文（claim 占位已取消，速度以正文为准）",
         "关键词：永驻 {permanent_count}，临时 {temp_count}"
         "（/keywords 查看剩余时长）".format(**keyword_counts),
     ]
@@ -2173,7 +2172,6 @@ def _expired_external_ids(state: dict) -> set:
     return expired
 
 
-
 _REFERENTIAL_CUES = (
     "这个", "那个", "这条", "那条", "上面", "引用", "刚才", "你说的",
     "你回复", "回我哪", "哪一个", "哪个", "这句", "那句",
@@ -2977,11 +2975,9 @@ def _coalesce_ready(state: dict, now: float | None = None) -> bool:
 # Daemon (intake + claim + wake payload)
 # --------------------------------------------------------------------------
 
-def _claim_and_payload(store: JsonStateStore,
-                       placeholder_sender=None) -> dict | None:
+def _claim_and_payload(store: JsonStateStore) -> dict | None:
     batch_size = _env_int("QQ_BRIDGE_BATCH_SIZE", 3)
     stale_ttl = float(_env_int("QQ_BRIDGE_STALE_TTL", int(queue_core.DEFAULT_STALE_TTL)))
-    placeholder_target = None
     with store.transaction() as state:
         _ensure_adapter_state(state)
         keywords_mod.prune_temp_keywords(state)
@@ -3016,20 +3012,12 @@ def _claim_and_payload(store: JsonStateStore,
                 break
         else:
             return None
-        placeholder_target = claim_placeholder_target(
-            {"items": kept}, state=state)
         payload = build_payload(
             state, {"claim_token": batch["claim_token"], "items": kept})
-    if placeholder_target is not None and placeholder_sender is not None:
-        try:
-            placeholder_sender(placeholder_target)
-        except Exception:
-            pass
     return payload
 
 
-def _safe_claim_and_payload(store: JsonStateStore,
-                            placeholder_sender=None) -> dict | None:
+def _safe_claim_and_payload(store: JsonStateStore) -> dict | None:
     """Claim a batch and build its payload, never raising.
 
     A claim failure must never take down intake: when claiming
@@ -3039,8 +3027,7 @@ def _safe_claim_and_payload(store: JsonStateStore,
     self-heals instead of stalling the lane (2026-12-10 曦仔 bug).
     """
     try:
-        return _claim_and_payload(
-            store, placeholder_sender=placeholder_sender)
+        return _claim_and_payload(store)
     except Exception as exc:  # noqa: BLE001 - claim must never kill intake
         print(f"[qq] claim failed (will retry on sweep): {exc!r}",
               flush=True)
@@ -3048,7 +3035,7 @@ def _safe_claim_and_payload(store: JsonStateStore,
 
 
 def _claim_sweep(store: JsonStateStore, stop: "threading.Event",
-                 interval: float, placeholder_sender=None) -> None:
+                 interval: float) -> None:
     """Background sweep: claim pending items even when no new
     message arrives.
 
@@ -3059,8 +3046,7 @@ def _claim_sweep(store: JsonStateStore, stop: "threading.Event",
     claim self-heals instead of needing a restart.
     """
     while not stop.wait(interval):
-        payload = _safe_claim_and_payload(
-            store, placeholder_sender=placeholder_sender)
+        payload = _safe_claim_and_payload(store)
         if payload is not None:
             print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -3076,10 +3062,6 @@ def run_daemon(app_id: str, secret: str) -> int:
     # One downloader for the daemon lifetime; the token is fetched
     # lazily on the first image download, not at connect time.
     downloader = AttachmentDownloader(app_id, secret)
-
-    def _placeholder_sender(target):
-        spawn_claim_placeholder(
-            target, app_id, secret, store=store)
 
     def _should_collect_images(event_type: str, data: dict) -> bool:
         """Gate for inbound image downloads: only fetch images for a
@@ -3185,8 +3167,7 @@ def run_daemon(app_id: str, secret: str) -> int:
         # the sweep (default 10s) claims everything else, after
         # the coalesce settle window.
         if is_owner_item:
-            payload = _safe_claim_and_payload(
-                store, placeholder_sender=_placeholder_sender)
+            payload = _safe_claim_and_payload(store)
             if payload is not None:
                 print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -3204,7 +3185,7 @@ def run_daemon(app_id: str, secret: str) -> int:
     sweep_stop = threading.Event()
     sweep_thread = threading.Thread(
         target=_claim_sweep,
-        args=(store, sweep_stop, sweep_interval, _placeholder_sender),
+        args=(store, sweep_stop, sweep_interval),
         name="qq-claim-sweep", daemon=True,
     )
     sweep_thread.start()
@@ -3410,161 +3391,6 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
         )
         return {"ok": False, "stage": "unknown"}
     return {"ok": True, "message_id": message_id}
-
-
-
-
-def send_placeholder(chat_type: str, chat_id: str, text: str,
-                     app_id: str, secret: str,
-                     limiter=None, mentions=None) -> dict:
-    """Send a short placeholder proactively, without touching the
-    queue. Best effort: failure returns {"ok": False} and the full
-    reply still comes via reply_cycle. Never claims."""
-    if not text or chat_type not in ("group", "c2c") or not chat_id:
-        return {"ok": False, "stage": "input"}
-    limiter = limiter or RateLimiter()
-    scope = "group" if chat_type == "group" else "c2c"
-    if not limiter.allow(scope, "proactive"):
-        return {"ok": False, "stage": "rate_limited"}
-    try:
-        access_token = cached_access_token(app_id, secret)
-        if scope == "group":
-            result = send_group_message(
-                access_token, chat_id, text, mentions=mentions)
-        else:
-            result = send_c2c_message(access_token, chat_id, text)
-    except QQError as exc:
-        print(f"[qq] placeholder send failed: {exc}", file=sys.stderr)
-        return {"ok": False, "stage": "unknown"}
-    message_id = result.get("id")
-    if not message_id:
-        return {"ok": False, "stage": "unknown"}
-    return {"ok": True, "message_id": message_id}
-
-
-PLACEHOLDER_TEXT = "收到，正在处理…"
-
-
-_ACK_ONLY_RE = re.compile(
-    r"^\s*(?:<@[^>]+>\s*)?[@＠]?\s*\S{0,12}?"
-    r"(收到|知悉|确认收到|好的|明白了|谢谢|辛苦了)")
-_PLACEHOLDER_TASK_CUES = (
-    "?", "？", "吗", "请", "帮", "处理", "升级", "测试", "查",
-    "发", "报", "修", "改", "看", "回答", "回复", "解决",
-)
-
-
-def _placeholder_eligible(item: dict, state: dict | None = None) -> bool:
-    """A placeholder promises a reply, so only send one when a
-    reply is actually expected: explicit @/name or context items
-    that need a reply.  Keyword-only items are evaluation-only
-    (the agent may close them silently) and ack-only confirmations
-    must not be answered with "收到，正在处理…"."""
-    mentioned = item.get("mentioned")
-    if isinstance(mentioned, dict):
-        if not mentioned.get("addressed"):
-            return False
-        if mentioned.get("keyword") and not mentioned.get("at") \
-                and not mentioned.get("name"):
-            return False
-    text = item.get("text") or ""
-    if _ACK_ONLY_RE.search(text) and not any(
-            cue in text for cue in _PLACEHOLDER_TASK_CUES):
-        return False
-    if isinstance(mentioned, dict) and mentioned.get("context") \
-            and not mentioned.get("at") and not mentioned.get("name"):
-        return needs_reply(text, mentioned, recent=[])
-    return True
-
-
-def claim_placeholder_target(batch: dict, state: dict | None = None):
-    """Decide + mark the claim-time placeholder (latency fix).
-
-    Called inside the claim transaction.  Marks
-    ``placeholder_marked_at``/``placeholder_sent_at`` so a
-    lease-recycle re-claim never double-posts, and returns a
-    target dict; the send happens after commit in a thread and
-    records ``placeholder_delivered_at``/message id on success,
-    which is what claim->placeholder latency is measured from.
-    """
-    for item in (batch or {}).get("items") or []:
-        if not isinstance(item, dict):
-            continue
-        if item.get("placeholder_sent_at"):
-            continue
-        if not _placeholder_eligible(item, state=state):
-            continue
-        now = time.time()
-        item["placeholder_marked_at"] = now
-        item["placeholder_sent_at"] = now
-        return {
-            "external_id": str(item.get("external_id") or ""),
-            "chat_type": "group" if item.get("chat_type") == "group"
-            else "c2c",
-            "chat_id": str(item.get("chat_id") or ""),
-            "sender_id": str(item.get("sender_id") or ""),
-            "text": _labelled_reply_text(item, PLACEHOLDER_TEXT),
-            "claimed_at": item.get("claimed_at"),
-            "marked_at": now,
-        }
-    return None
-
-
-def spawn_claim_placeholder(target, app_id: str, secret: str,
-                            limiter=None, store=None) -> None:
-    """Fire the claim placeholder in a daemon thread (best effort).
-
-    ``target`` is the dict from :func:`claim_placeholder_target`
-    (a legacy ``(chat_type, chat_id, text)`` tuple still works).
-    With ``store``, the delivery outcome is recorded on the item
-    so claim->placeholder latency is measured, not assumed.
-    """
-    if not target:
-        return
-    sender_id = ""
-    if isinstance(target, dict):
-        chat_type = target.get("chat_type") or "group"
-        chat_id = target.get("chat_id") or ""
-        text = target.get("text") or PLACEHOLDER_TEXT
-        external_id = target.get("external_id") or ""
-        sender_id = str(target.get("sender_id") or "")
-    else:
-        chat_type, chat_id, text = target
-        external_id = ""
-    if not chat_id:
-        return
-
-    def _send():
-        result = {"ok": False, "stage": "unknown"}
-        try:
-            result = send_placeholder(
-                chat_type, chat_id, text, app_id, secret,
-                limiter=limiter,
-                mentions=([sender_id] if chat_type == "group"
-                           and sender_id else None))
-        except Exception as exc:  # never block the real reply
-            print(f"[qq] claim placeholder failed: {exc!r}",
-                  file=sys.stderr)
-        if store is not None and external_id:
-            try:
-                with store.transaction() as state:
-                    _ensure_adapter_state(state)
-                    item = queue_core.find_item(
-                        state, PLATFORM, external_id)
-                    if item is not None:
-                        if result.get("ok"):
-                            item["placeholder_delivered_at"] = time.time()
-                            item["placeholder_message_id"] = str(
-                                result.get("message_id") or "")
-                        else:
-                            item["placeholder_failed_at"] = time.time()
-                            item["placeholder_failure_stage"] = str(
-                                result.get("stage") or "unknown")
-            except Exception:
-                pass
-
-    threading.Thread(target=_send, name="qq-claim-placeholder",
-                     daemon=True).start()
 
 
 def _keyword_hits_of(item: dict | None) -> list:
