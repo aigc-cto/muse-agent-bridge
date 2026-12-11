@@ -308,7 +308,16 @@ def main():
     # Cloud is the default after cutover. Local state/daemon mode is
     # explicit opt-in only, so a missing env var can never revive
     # the local gateway path or split claims with the cloud queue.
-    if os.environ.get("QQ_BRIDGE_TERMINAL_MODE", "cloud") != "local":
+    mode = os.environ.get("QQ_BRIDGE_TERMINAL_MODE")
+    if not mode:  # failover mode file (防灾切换记录)
+        try:
+            with open(os.path.expanduser(
+                    "~/.local/state/qq-bridge/mode.json"),
+                    encoding="utf-8") as fh:
+                mode = json.load(fh).get("mode", "cloud")
+        except (OSError, ValueError):
+            mode = "cloud"
+    if mode != "local":
         return _cloud_main()
     store = JsonStateStore(BRIDGE_STATE)
     try:

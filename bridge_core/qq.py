@@ -3151,6 +3151,7 @@ def _claim_and_payload(store: JsonStateStore) -> dict | None:
                 stale_ttl=stale_ttl,
                 group_pending_ttl=queue_core.DEFAULT_GROUP_PENDING_TTL,
                 private_pending_ttl=None,
+                passive_reply_ttl=queue_core.PASSIVE_REPLY_TTL,
             )
             if batch is None:
                 return None

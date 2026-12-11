@@ -259,7 +259,7 @@ class TestKeywordAddressing(KeywordCase):
                         sender_id=OWNER, sender_name="owner",
                         is_bot=False, text=text, date=None,
                         item_class=queue_core.CLASS_REQUEST,
-                        now=1000.0)
+                        now=__import__("time").time())
                     item["mentioned"] = mentioned
                 with mock.patch.object(
                         qq_adapter, "send_group_message") as send_group:

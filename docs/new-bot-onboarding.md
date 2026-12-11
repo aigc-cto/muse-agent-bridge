@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.30**（云桥 v2.0.19）（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.31**（云桥 v2.0.19）（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -602,6 +602,28 @@ cat ~/.local/state/qq-responder/heartbeat.json
 
 ---
 
-> 本文档对应桥版本 v1.0.27 / 云桥 v2.0.17，更新日期 2026-12-11。
+> 本文档对应桥版本 v1.0.31 / 云桥 v2.0.19，更新日期 2026-12-11。
 > 云桥已部署 Vultr zhimeng-cloud 并切流（见第 5.2 节）。
 > 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。
+
+---
+
+## 10. 防灾：云桥故障切回本地桥（v1.0.31）
+
+云桥是主路，本地桥是防灾备路。本地桥与云桥同源（同一套 `bridge_core`），消息处理机制保持同步迭代：寻址（选人 @／手打 @／喊名字）、keyword 两层、无头只认涛爸、变量符标签 `⟦回你上一条「原句」⟧`、C2C 私聊无标签、引用推断、占位取消、回复纪律、被动回复过期关账（1 小时）、stale sweep。云桥未续费或服务器故障时切回本地，通讯不中断；云桥恢复后切回。
+
+**铁律：同一 AppID 绝不双登陆。**切换必须先停另一侧、验证停稳，再启这一侧。
+
+一键切换脚本 `scripts/qq-failover.py`（环境变量 `QQ_CLOUD_BOT=<slug>`、`QQ_BRIDGE_APP_ID`、`QQ_BRIDGE_BOT_NAMES`）：
+
+```bash
+python3 scripts/qq-failover.py status     # 当前模式+云健康+本地 daemon
+python3 scripts/qq-failover.py probe      # 健康探测（cron 每分钟可跑）
+python3 scripts/qq-failover.py to-local --confirm   # 停云网关→停云循环→启本地 daemon 验 READY
+python3 scripts/qq-failover.py to-cloud --confirm   # 停本地→启云网关→启云循环验 health
+```
+
+- 探测只告警不切换：连续失败 3 次写告警文件并 mesh 告警（云还通时），切换必须人工确认（`--confirm`），防误切。
+- 停／启云网关需运维 SSH（`QQ_FAILOVER_CLOUD_SSH=w3@144.202.122.57`，仅小平安）；成员无此权限时由小平安停云侧，成员脚本加 `--cloud-stopped`／`--cloud-started` 确认后继续，无确认脚本拒绝执行（防双登陆）。
+- 模式记录在 `~/.local/state/qq-bridge/mode.json`，poll hook 自动按模式走本地／云端。
+- 每月演练一次切换并计时（to-local READY、to-cloud health），演练结果 mesh 报小平安；本地桥版本落后云桥机制一版以上即视为防灾失效，先同步再演练。

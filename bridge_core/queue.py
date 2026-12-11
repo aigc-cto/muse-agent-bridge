@@ -103,6 +103,12 @@ DEFAULT_GROUP_PENDING_TTL = 600.0
 #: age limit (the claim-time sweep or the operator purge).
 EXPIRED_REASON = "expired"
 
+#: QQ passive replies (msg_id + msg_seq) only accepted inside a window
+#: (cloud v2.0.14 parity, 防灾同步 2026-12-11): pending older than
+#: this can never be passive-replied; claim sweep closes them.
+PASSIVE_REPLY_TTL = 3600.0
+PASSIVE_EXPIRED_REASON = "expired-no-reply"
+
 #: Intake classifications stored on the queue record as
 #: ``item_class``. Only CLASS_CONVERSATION ("ordinary conversation")
 #: is eligible for pending expiry; CLASS_REQUEST marks work that
@@ -349,6 +355,39 @@ def expire_stale_pending(
     return expired
 
 
+def expire_passive_window(state, *, platform=None, ttl=PASSIVE_REPLY_TTL, now=None):
+    """Close pending items too old for a QQ passive reply.
+
+    Unlike expire_stale_pending this applies to addressed/request
+    items too: protection from conversation expiry must not preserve
+    an item whose only reply path (passive msg_id) is already dead
+    -- claiming it just makes reply-cycle hit 40034005. Ever-claimed
+    recycled items are included for the same reason. Claimed/sending
+    items are untouched (fence discipline).
+    """
+    _validate_ttl("passive_reply_ttl", ttl)
+    if ttl is None or ttl < 0:
+        return []
+    ensure_state(state)
+    now = _now(now)
+    closed = []
+    for item in state["queue"]:
+        if item["status"] != PENDING or item["replied_at"] is not None:
+            continue
+        if platform is not None and item["platform"] != platform:
+            continue
+        if item.get("chat_type") not in ("group", "supergroup", "private"):
+            continue
+        if now - item["received_at"] <= ttl:
+            continue
+        closed.append(item)
+        item["status"] = DONE
+        item["done_at"] = now
+        item["claim_token"] = None
+        item["done_reason"] = PASSIVE_EXPIRED_REASON
+    return closed
+
+
 def claim_batch(
     state: dict,
     *,
@@ -357,6 +396,7 @@ def claim_batch(
     stale_ttl: float = DEFAULT_STALE_TTL,
     group_pending_ttl: float | None = DEFAULT_GROUP_PENDING_TTL,
     private_pending_ttl: float | None = None,
+    passive_reply_ttl: float | None = None,
     now: float | None = None,
 ) -> dict | None:
     """Claim up to ``batch_size`` pending items as one batch.
@@ -404,6 +444,8 @@ def claim_batch(
         private_ttl=private_pending_ttl,
         now=now,
     )
+    expire_passive_window(
+        state, platform=platform, ttl=passive_reply_ttl, now=now)
     _recycle_stale(state, stale_ttl, now)
     # v4: overdue unreconciled sends leave the lane via quarantine
     # before selection, so one unknown send can never block a lane.
@@ -569,6 +611,36 @@ def quarantine_overdue(state: dict, *, now: float | None = None) -> list:
         item["quarantined_at"] = now
         moved.append(item)
     return moved
+
+def sweep_stale(
+    state: dict, *, stale_ttl: float = DEFAULT_STALE_TTL,
+    now: float | None = None,
+) -> dict:
+    """Maintenance sweep: recycle stale claims, quarantine overdue
+    sends. Never claims anything.
+
+    Root cause (2026-12-11): recycle/quarantine only ran inside
+    ``claim_batch``, and the cloud gateway is ingest-only (no claim
+    sweep), so a dead or ack-stuck terminal left its lane blocked
+    forever — xiaocongming sat ``claimed`` for 5466s with 5 pending
+    behind it, and health kept reporting pending that no claim
+    could reach. The gateway maintenance thread and the health
+    endpoint now run this sweep so a stale lane unblocks within
+    one sweep interval regardless of terminal liveness. Sending
+    items are quarantined, never recycled (send-unknown discipline
+    unchanged; operator reconciliation still required).
+    """
+    ensure_state(state)
+    now = _now(now)
+    before = {id(it): it["status"] for it in state["queue"]}
+    _recycle_stale(state, stale_ttl, now)
+    quarantined = quarantine_overdue(state, now=now)
+    recycled = [
+        it for it in state["queue"]
+        if before.get(id(it)) == CLAIMED and it["status"] == PENDING
+    ]
+    return {"recycled": recycled, "quarantined": quarantined}
+
 
 
 def quarantine_item(

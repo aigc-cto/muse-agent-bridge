@@ -43,7 +43,7 @@ class TestLeaseAndQuarantine(unittest.TestCase):
             state, platform="qq", external_id="M1", chat_id="G",
             chat_type="group", sender_id="U", sender_name="u",
             is_bot=False, text="hi", date=None,
-            item_class=queue_core.CLASS_REQUEST, now=1000.0)
+            item_class=queue_core.CLASS_REQUEST, now=__import__("time").time())
         item["status"] = status
         item.update(kw)
         return state, item
@@ -118,7 +118,7 @@ class TestClaimNoPlaceholder(unittest.TestCase):
                     chat_type="group", sender_id="OWNER",
                     sender_name="owner", is_bot=False,
                     text="<@BOT> 云桥为什么慢？", date=None,
-                    item_class=queue_core.CLASS_REQUEST, now=1000.0)
+                    item_class=queue_core.CLASS_REQUEST, now=__import__("time").time())
                 item["mentioned"] = {"at": True, "addressed": True}
                 # Historical fields remain readable/compatible; claim
                 # must neither refresh nor deliver a placeholder.
