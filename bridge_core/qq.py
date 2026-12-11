@@ -81,6 +81,7 @@ except ImportError:  # pragma: no cover - import path is environment-specific
 
 from . import queue as queue_core
 from . import checkpoint as checkpoint_mod
+from . import inbound as inbound_mod
 from .store import JsonStateStore
 
 PLATFORM = "qq"
@@ -196,6 +197,19 @@ def _env_int(name: str, default: int) -> int:
 # --------------------------------------------------------------------------
 # REST (urllib — the verified transport; no aiohttp/botpy here)
 # --------------------------------------------------------------------------
+
+
+def local_version() -> str:
+    """Bridge version, from the VERSION file next to bridge_core."""
+    try:
+        with open(
+            os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                         "VERSION"),
+            "r", encoding="utf-8",
+        ) as handle:
+            return handle.read().strip()
+    except OSError:
+        return "unknown"
 
 def _http_json(url: str, *, method: str = "GET", body: dict | None = None,
                headers: dict | None = None, timeout: float = 30.0) -> dict:
@@ -569,14 +583,25 @@ def _attachment_url_allowed(url: str) -> bool:
 
 
 class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only onto allowlisted QQ/Tencent hosts."""
+    """Follow redirects only onto allowlisted QQ/Tencent hosts.
+
+    Every hop is revalidated (MuseConnect-inspired): the target is
+    resolved against the current URL first, so a relative redirect
+    cannot smuggle an unchecked host past the allowlist, and the
+    hop count is capped well below urllib's default.
+    """
+
+    max_redirections = 4
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _attachment_url_allowed(newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _attachment_url_allowed(resolved):
             raise QQError(
-                f"refusing redirect to non-QQ host: {newurl[:120]}"
+                "refusing redirect to non-QQ host: "
+                f"{urllib.parse.urlparse(resolved).hostname}"
             )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(
+            req, fp, code, msg, headers, resolved)
 
 
 # Regional mirrors of QQ's NT multimedia CDN. Verified 2026-12-11
@@ -627,7 +652,7 @@ def download_attachment(url: str, dest_path: str,
             f"{url[:120]}"
         )
     opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
-    headers = {}
+    headers = {"Accept-Encoding": "identity"}
     if access_token:
         headers["Authorization"] = f"QQBot {access_token}"
     attempt_timeout = min(timeout, 12.0)
@@ -644,7 +669,9 @@ def download_attachment(url: str, dest_path: str,
                 # Retry once without the auth header (public CDN URL).
                 try:
                     resp = opener.open(
-                        urllib.request.Request(candidate),
+                        urllib.request.Request(
+                            candidate,
+                            headers={"Accept-Encoding": "identity"}),
                         timeout=attempt_timeout)
                     break
                 except Exception as exc2:  # noqa: BLE001
@@ -657,6 +684,36 @@ def download_attachment(url: str, dest_path: str,
     if resp is None:
         raise QQError(
             f"attachment download failed: {last_error}") from last_error
+    # Final-response validation (MuseConnect-inspired): the URL we
+    # actually landed on must still be allowlisted, a non-identity
+    # Content-Encoding is refused (we asked for identity; anything
+    # else is a proxy/CDN surprise we will not decode), and a
+    # declared Content-Length past the cap is refused before reading.
+    try:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else None
+        if final_url and not _attachment_url_allowed(final_url):
+            raise QQError("refusing attachment from non-QQ host: "
+                          f"{urllib.parse.urlparse(final_url).hostname}")
+        resp_headers = getattr(resp, "headers", None)
+        if resp_headers is not None:
+            encoding = (resp_headers.get("Content-Encoding")
+                        or "identity").strip().lower()
+            if encoding != "identity":
+                raise QQError(
+                    f"refusing attachment content-encoding: {encoding}")
+            declared = resp_headers.get("Content-Length")
+            if declared is not None:
+                try:
+                    declared_size = int(declared)
+                except (TypeError, ValueError):
+                    declared_size = -1
+                if declared_size > MAX_IMAGE_BYTES:
+                    raise QQError(
+                        f"attachment exceeds {MAX_IMAGE_BYTES} bytes")
+    except QQError:
+        with contextlib.suppress(Exception):
+            resp.close()
+        raise
     parent = os.path.dirname(dest_path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".img.")
@@ -890,6 +947,269 @@ class RateLimiter:
             return True
 
 
+
+# --------------------------------------------------------------------------
+# Slash commands + proactive-push subscriptions (MuseConnect-inspired)
+#
+# /status, /push here, /push off and /push status are handled at the
+# gateway layer and never enter the agent wake queue.  Group commands
+# require an @ (selected or hand-typed, which are equivalent); private
+# commands trigger directly.  /status and /push status are readable by
+# anyone who can address the bot; changing a subscription is limited
+# to the owner (涛爸) and configured admins (曦仔), via state
+# ``admin_ids`` or QQ_BRIDGE_ADMIN_IDS (comma-separated openids; QQ
+# openids are app-scoped, so each bot configures its own values).
+# Subscriptions persist in the cloud SQLite state, or in a 0600 side
+# file next to the local JSON state.
+# --------------------------------------------------------------------------
+
+def _admin_ids(state: dict) -> set[str]:
+    ids = {str(state.get("owner_id"))} if state.get("owner_id") else set()
+    raw_admins = state.get("admin_ids") or []
+    if isinstance(raw_admins, (list, tuple, set)):
+        ids.update(str(item) for item in raw_admins if item)
+    ids.update(
+        part.strip()
+        for part in os.environ.get("QQ_BRIDGE_ADMIN_IDS", "").split(",")
+        if part.strip()
+    )
+    return ids
+
+
+def _push_subscriptions_in_state(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return explicit
+    env = os.environ.get("QQ_BRIDGE_PUSH_SUBSCRIPTIONS_IN_STATE", "")
+    if env.strip():
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    return state_path().lower().endswith((".db", ".sqlite", ".sqlite3"))
+
+
+def push_subscriptions_path() -> str:
+    """Side file for push subscriptions next to the local JSON state."""
+    return (
+        os.environ.get("QQ_BRIDGE_PUSH_SUBSCRIPTIONS_PATH")
+        or state_path() + ".push-subscriptions.json"
+    )
+
+
+@contextlib.contextmanager
+def _push_subscription_container(state: dict, *, in_state: bool | None = None):
+    """Yield the dict holding ``push_subscriptions``, persisting on exit.
+
+    In-state mode mutates the caller's state dict (the surrounding
+    store transaction persists it — SQLite on the cloud).  Side-file
+    mode loads/saves a 0600 JSON file next to the local state under
+    an flock, so the daemon and CLI cannot lose each other's writes.
+    """
+    if _push_subscriptions_in_state(in_state):
+        yield state
+        return
+    path = push_subscriptions_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        container: dict = {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                container = loaded
+        except (OSError, ValueError):
+            container = {}
+        yield container
+        fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".push.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(container, handle, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _queue_status_counts(state: dict) -> dict:
+    counts = {"pending": 0, "claimed": 0, "sending": 0, "quarantined": 0}
+    for item in state.get("queue", []):
+        status = item.get("status")
+        if status in counts:
+            counts[status] += 1
+    return counts
+
+
+def bridge_status_text(state: dict, *, ready: bool = False,
+                       subscribed: bool | None = None) -> str:
+    counts = _queue_status_counts(state)
+    lines = [
+        f"桥状态：版本 {local_version()}，网关 {'READY' if ready else '未确认 READY'}",
+        "队列：pending {pending}，claimed {claimed}，"
+        "sending {sending}，quarantined {quarantined}".format(**counts),
+    ]
+    if subscribed is not None:
+        lines.append(
+            "主动推送：当前会话已订阅" if subscribed
+            else "主动推送：当前会话未订阅（/push here 订阅）"
+        )
+    return "\n".join(lines)
+
+
+def slash_command_reply(store, inbound, command: str, *,
+                        ready: bool = False,
+                        subscriptions_in_state: bool | None = None) -> str:
+    """Compute (and persist, for /push changes) a command reply."""
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        with _push_subscription_container(
+                state, in_state=subscriptions_in_state) as container:
+            subscribed = inbound_mod.push_is_subscribed(
+                container, channel=inbound.channel, chat_id=inbound.chat_id)
+            if command == inbound_mod.COMMAND_STATUS:
+                return bridge_status_text(
+                    state, ready=ready, subscribed=subscribed)
+            if command == inbound_mod.COMMAND_PUSH_STATUS:
+                return (
+                    "主动推送：当前会话已订阅。" if subscribed
+                    else "主动推送：当前会话未订阅。涛爸/曦仔可用 /push here 订阅。"
+                )
+            if inbound.user_id not in _admin_ids(state):
+                return "主动推送订阅变更只限涛爸和曦仔。"
+            if command == inbound_mod.COMMAND_PUSH_HERE:
+                added = inbound_mod.push_subscribe(
+                    container, channel=inbound.channel,
+                    chat_id=inbound.chat_id, scope=inbound.scope,
+                    subscribed_by=inbound.user_id)
+                return (
+                    "主动推送已订阅当前会话。" if added
+                    else "主动推送：当前会话已订阅，无需重复订阅。"
+                )
+            if command == inbound_mod.COMMAND_PUSH_OFF:
+                removed = inbound_mod.push_unsubscribe(
+                    container, channel=inbound.channel,
+                    chat_id=inbound.chat_id)
+                return (
+                    "主动推送已取消当前会话订阅。" if removed
+                    else "主动推送：当前会话原本未订阅。"
+                )
+    return "未知命令。可用：/status、/push here、/push off、/push status。"
+
+
+def _send_command_reply(inbound, text: str, app_id: str, secret: str,
+                        limiter: RateLimiter | None = None) -> dict:
+    limiter = limiter or RateLimiter()
+    scope = "group" if inbound.scope == "group" else "c2c"
+    if not limiter.allow(scope, "passive"):
+        return {"ok": False, "stage": "rate_limited"}
+    try:
+        access_token, _expires = get_access_token(app_id, secret)
+        if scope == "group":
+            mentions = (
+                [inbound.user_id]
+                if inbound.user_id
+                and not _already_mentions(text, inbound.user_id)
+                else None
+            )
+            result = send_group_message(
+                access_token, inbound.chat_id, text,
+                msg_id=inbound.message_id or None, msg_seq=1,
+                mentions=mentions)
+        else:
+            result = send_c2c_message(
+                access_token, inbound.chat_id, text,
+                msg_id=inbound.message_id or None, msg_seq=1)
+    except QQError as exc:
+        print(f"[qq] slash command reply failed: {exc}", flush=True)
+        return {"ok": False, "stage": "unknown"}
+    if not result.get("id"):
+        return {"ok": False, "stage": "unknown"}
+    return {"ok": True, "message_id": result["id"]}
+
+
+def maybe_handle_slash_command(store, inbound, *, at_mentioned: bool,
+                               app_id: str, secret: str,
+                               ready: bool = False,
+                               limiter: RateLimiter | None = None,
+                               subscriptions_in_state: bool | None = None) -> bool:
+    """Handle an exact slash command at the gateway layer.
+
+    Returns True when the message was a command (handled or refused)
+    and must not be enqueued for the agent.  Group commands require
+    an @ (selected or hand-typed); name/context/keyword addressing
+    alone never triggers a command, so ordinary conversation cannot
+    be swallowed.  Private commands trigger directly.
+    """
+    if inbound.scope == "group" and not at_mentioned:
+        return False
+    command = inbound_mod.parse_slash_command(
+        inbound.text, bot_names=bot_names())
+    if command is None:
+        return False
+    text = slash_command_reply(
+        store, inbound, command, ready=ready,
+        subscriptions_in_state=subscriptions_in_state)
+    result = _send_command_reply(inbound, text, app_id, secret, limiter)
+    print(
+        f"[qq] slash command {command} scope={inbound.scope} "
+        f"chat_id={inbound.chat_id} ok={result.get('ok')}",
+        flush=True,
+    )
+    return True
+
+
+def send_to_push_subscribers(store, text: str, app_id: str, secret: str,
+                             limiter: RateLimiter | None = None,
+                             subscriptions_in_state: bool | None = None) -> dict:
+    """Proactively send ``text`` to every subscribed QQ conversation."""
+    if not text:
+        return {"ok": False, "stage": "input", "sent": 0, "failed": 0}
+    with store.transaction() as state:
+        _ensure_adapter_state(state)
+        with _push_subscription_container(
+                state, in_state=subscriptions_in_state) as container:
+            subscribers = inbound_mod.push_subscribers(
+                container, channel=PLATFORM)
+    limiter = limiter or RateLimiter()
+    sent = failed = 0
+    results = []
+    access_token = None
+    for row in subscribers:
+        scope = "group" if row.get("scope") == "group" else "c2c"
+        chat_id = str(row.get("chat_id") or "")
+        if not chat_id or not limiter.allow(scope, "proactive"):
+            failed += 1
+            results.append({"chat_id": chat_id, "ok": False,
+                            "stage": "rate_limited"})
+            continue
+        try:
+            if access_token is None:
+                access_token, _expires = get_access_token(app_id, secret)
+            if scope == "group":
+                result = send_group_message(access_token, chat_id, text)
+            else:
+                result = send_c2c_message(access_token, chat_id, text)
+        except QQError as exc:
+            failed += 1
+            results.append({"chat_id": chat_id, "ok": False,
+                            "stage": "unknown", "error": str(exc)})
+            continue
+        if result.get("id"):
+            sent += 1
+            results.append({"chat_id": chat_id, "ok": True,
+                            "message_id": result["id"]})
+        else:
+            failed += 1
+            results.append({"chat_id": chat_id, "ok": False,
+                            "stage": "unknown"})
+    return {"ok": failed == 0, "sent": sent, "failed": failed,
+            "results": results}
+
+
 # --------------------------------------------------------------------------
 # Intake classification (mirrors the Telegram adapter's protection logic)
 # --------------------------------------------------------------------------
@@ -932,7 +1252,8 @@ def _ensure_adapter_state(state: dict) -> dict:
 def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
                     mentioned_bot: bool = True,
                     images: list | None = None,
-                    mentioned: dict | None = None) -> dict | None:
+                    mentioned: dict | None = None,
+                    inbound=None) -> dict | None:
     """Enqueue one GROUP_AT_MESSAGE_CREATE dispatch payload (``d``).
 
     ``data`` fields (botpy GroupMessage): id, content, timestamp,
@@ -947,14 +1268,15 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
     True}`` (a GROUP_AT event is an @-mention by definition).
     """
     _ensure_adapter_state(state)
-    group_openid = data.get("group_openid")
+    if inbound is None:
+        inbound = inbound_mod.normalize_qq_inbound(EV_GROUP_AT, data)
+    group_openid = inbound.chat_id
     allowlist = _group_allowlists()
     if allowlist and group_openid not in allowlist:
         return None
-    message_id = data.get("id")
-    author = data.get("author") or {}
-    sender_id = author.get("member_openid")
-    content = data.get("content") or ""
+    message_id = inbound.message_id
+    sender_id = inbound.user_id
+    content = inbound.text
     # QQ group @-mentions arrive with the bot's @ stripped by some clients
     # and present in others; the text is used as delivered.
     item_class = classify_message(
@@ -965,8 +1287,8 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
         state, platform=PLATFORM, external_id=message_id,
         chat_id=group_openid, chat_type="group",
         sender_id=sender_id,
-        sender_name=author.get("username"),
-        is_bot=bool(author.get("bot")),
+        sender_name=inbound.user_name,
+        is_bot=inbound.is_bot,
         text=content, date=data.get("timestamp"),
         item_class=item_class, now=now,
     )
@@ -980,6 +1302,7 @@ def ingest_group_at(state: dict, data: dict, *, now: float | None = None,
                 "addressed": True,
             }
         item["mentioned"] = mentioned
+        item["inbound"] = inbound.with_mentioned(mentioned).queue_metadata()
     if item is not None and state.get("group_id") is None \
             and sender_id == state.get("owner_id"):
         state["group_id"] = group_openid
@@ -1456,7 +1779,8 @@ def filter_context_no_reply(state: dict, batch_items: list) -> list:
 
 def ingest_group_message(state: dict, data: dict, bot_id: str | None,
                          *, now: float | None = None,
-                         images: list | None = None) -> dict | None:
+                         images: list | None = None,
+                         inbound=None) -> dict | None:
     """Enqueue one GROUP_MESSAGE_CREATE dispatch payload (``d``).
 
     Full enqueue with a ``mentioned`` flag (v1.0.6, 涛爸 2026-12-11
@@ -1497,8 +1821,11 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     # BEFORE the strip below, on the raw content; `recent` is the
     # conversation this message lands in (the message itself is
     # not in the queue yet).
+    if inbound is None:
+        inbound = inbound_mod.normalize_qq_inbound(EV_GROUP, data)
     mentioned = _group_message_addressed(
-        data, bot_id, recent=_recent_context(state, data.get("group_openid")))
+        data, bot_id, recent=_recent_context(state, inbound.chat_id))
+    inbound = inbound.with_mentioned(mentioned)
     # Strip a leading <@member_openid> marker ONLY when it is not the
     # bot's own mention. The bot's own @ is addressing evidence: if the
     # bot is @-mentioned first and we strip its marker, the queued text
@@ -1526,7 +1853,8 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
     data["content"] = content
     # Same enqueue path as a group @-mention (same GroupMessage shape).
     item = ingest_group_at(state, data, now=now, mentioned_bot=mentioned["at"],
-                           images=images, mentioned=mentioned)
+                           images=images, mentioned=mentioned,
+                           inbound=inbound.with_text(content))
     if item is not None and not mentioned["addressed"]:
         # Context only: close at ingest so it can never be claimed,
         # woken, or replied to. It stays in the queue as context;
@@ -1540,7 +1868,8 @@ def ingest_group_message(state: dict, data: dict, bot_id: str | None,
 
 
 def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
-               images: list | None = None) -> dict | None:
+               images: list | None = None,
+               inbound=None) -> dict | None:
     """Enqueue one C2C_MESSAGE_CREATE dispatch payload (``d``).
 
     Only the adopted owner's DMs are served (same rule as Telegram).
@@ -1551,8 +1880,9 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
     :func:`collect_inbound_images` for this dispatch.
     """
     _ensure_adapter_state(state)
-    author = data.get("author") or {}
-    sender_id = author.get("user_openid")
+    if inbound is None:
+        inbound = inbound_mod.normalize_qq_inbound(EV_C2C, data)
+    sender_id = inbound.user_id
     print(f"[qq] c2c from user_openid={sender_id!r} "
           f"content={data.get('content')!r} owner={state.get('owner_id')!r} "
           f"attachments={len(data.get('attachments') or [])}",
@@ -1561,12 +1891,12 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
     if owner_id is None or sender_id != owner_id:
         return None
     item = queue_core.enqueue(
-        state, platform=PLATFORM, external_id=data.get("id"),
-        chat_id=sender_id, chat_type="private",
+        state, platform=PLATFORM, external_id=inbound.message_id,
+        chat_id=inbound.chat_id, chat_type="private",
         sender_id=sender_id,
-        sender_name=author.get("username"),
-        is_bot=bool(author.get("bot")),
-        text=data.get("content") or "", date=data.get("timestamp"),
+        sender_name=inbound.user_name,
+        is_bot=inbound.is_bot,
+        text=inbound.text, date=data.get("timestamp"),
         item_class=queue_core.CLASS_REQUEST, now=now,
     )
     _attach_images(item, images)
@@ -1575,10 +1905,12 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
         # in private chat); record the name check for the record.
         item["mentioned"] = {
             "at": False,
-            "name": name_addresses_bot(data.get("content") or ""),
+            "name": name_addresses_bot(inbound.text),
             "context": False,
             "addressed": True,
         }
+        item["inbound"] = inbound.with_mentioned(
+            item["mentioned"]).queue_metadata()
     return item
 
 
@@ -1736,6 +2068,9 @@ class QQGateway:
         self._ws = None
         self._stop = False
         self._ready = False
+        # Bounded duplicate-delivery cache in front of intake
+        # (MuseConnect-inspired); state-queue dedup still applies.
+        self._dedup = inbound_mod.LruDedup(capacity=500)
         self._verify_hb_sent = False
         self._log_prefix = "[qq]"
 
@@ -1833,6 +2168,11 @@ class QQGateway:
                 self._ready = True
                 self.log("resumed")
             elif event_type in (EV_GROUP_AT, EV_GROUP, EV_C2C):
+                if self._dedup.duplicate(
+                        msg.get("id") or msg.get("event_id"),
+                        data.get("id") or data.get("msg_id")):
+                    self.log(f"duplicate {event_type} dropped (LRU dedup)")
+                    return "ok"
                 if self.on_dispatch:
                     self.on_dispatch(event_type, data)
             else:
@@ -2331,7 +2671,7 @@ def run_daemon(app_id: str, secret: str) -> int:
     store = JsonStateStore(state_path())
     # Bot's own user id, from READY; used to spot @-mentions inside
     # GROUP_MESSAGE_CREATE payloads.
-    bot_id_holder: dict = {"id": None}
+    bot_id_holder: dict = {"id": None, "ready": False}
     # One downloader for the daemon lifetime; the token is fetched
     # lazily on the first image download, not at connect time.
     downloader = AttachmentDownloader(app_id, secret)
@@ -2360,6 +2700,27 @@ def run_daemon(app_id: str, secret: str) -> int:
         return False
 
     def on_dispatch(event_type: str, data: dict) -> None:
+        # Normalized inbound boundary: every channel payload becomes
+        # an InboundMessage before addressing, commands or queueing.
+        inbound = inbound_mod.normalize_qq_inbound(event_type, data)
+        # Slash commands are handled at the gateway layer and never
+        # enter the agent wake queue.  Group commands require an @
+        # (selected or hand-typed — equivalent); private commands
+        # trigger directly.
+        if event_type in (EV_GROUP_AT, EV_GROUP, EV_C2C):
+            at_mentioned = (
+                event_type == EV_GROUP_AT
+                or _mentions_bot(data, bot_id_holder["id"])
+                or hand_typed_at_bot(inbound.text)
+            )
+            try:
+                if maybe_handle_slash_command(
+                        store, inbound, at_mentioned=at_mentioned,
+                        app_id=app_id, secret=secret,
+                        ready=bool(bot_id_holder.get("ready"))):
+                    return
+            except Exception as exc:  # noqa: BLE001 - never kill intake
+                print(f"[qq] slash command failed: {exc!r}", flush=True)
         # Inbound images (v1.0.5): download BEFORE the transaction.
         # The store transaction holds an exclusive flock, so network
         # I/O inside it would block every other bridge process; and
@@ -2377,12 +2738,14 @@ def run_daemon(app_id: str, secret: str) -> int:
         with store.transaction() as state:
             _ensure_adapter_state(state)
             if event_type == EV_GROUP_AT:
-                item = ingest_group_at(state, data, images=images)
+                item = ingest_group_at(state, data, images=images,
+                                       inbound=inbound)
             elif event_type == EV_GROUP:
                 item = ingest_group_message(state, data, bot_id_holder["id"],
-                                            images=images)
+                                            images=images, inbound=inbound)
             elif event_type == EV_C2C:
-                item = ingest_c2c(state, data, images=images)
+                item = ingest_c2c(state, data, images=images,
+                                  inbound=inbound)
             else:
                 item = None
             if item is not None:
@@ -2425,6 +2788,7 @@ def run_daemon(app_id: str, secret: str) -> int:
         # The gateway already logs the READY line; record the bot's own
         # user id so GROUP_MESSAGE_CREATE @-mentions can be spotted.
         bot_id_holder["id"] = user.get("id")
+        bot_id_holder["ready"] = True
 
     # Burst coalescing (v1.0.8 proposal 5): the sweep is now the
     # primary claim path for non-owner messages (on-dispatch claims
@@ -2657,6 +3021,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Expire stale pending conversation items.")
     parser.add_argument("--adopt", metavar="OWNER_OPENID",
                         help="Bind the owner QQ user openid once.")
+    parser.add_argument("--push-subscribed", action="store_true",
+                        help="Send stdin text proactively to every "
+                        "/push here subscribed conversation.")
     args = parser.parse_args(argv)
 
     try:
@@ -2799,6 +3166,12 @@ def main(argv: list[str] | None = None) -> int:
             "external_ids": [item["external_id"] for item in expired],
         })
         return 0
+
+    if args.push_subscribed:
+        text = sys.stdin.read().strip()
+        result = send_to_push_subscribers(store, text, app_id, secret)
+        _print_json(result)
+        return 0 if result.get("ok") else 1
 
     if args.adopt:
         requested = args.adopt.strip()
