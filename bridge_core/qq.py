@@ -1794,25 +1794,47 @@ def context_addresses_bot(content: str, recent: list) -> bool:
     return False
 
 
-def _keyword_obvious_other_addressee(data: dict, text: str) -> bool:
-    """True when a headless-looking message is clearly for someone
-    else, so a keyword hit must not wake this bot: a structured @
-    of another member, a hand-typed @ of another member, another
-    member named as vocative, or a third-person hand-off
-    （「你问问他」).  Anything less obvious still wakes the agent,
-    which reads the context and decides (keyword = trigger to
-    evaluate, never a forced reply)."""
+def _explicit_other_addressee(data: dict, text: str,
+                              bot_id: str | None = None) -> bool:
+    """True when a message explicitly addresses someone else.
+
+    This is a hard guard for BOTH headless triggers (context and
+    keyword): if 涛爸 selects @小月亮 and asks 「你呢」, stripping
+    the structured marker leaves only 「你呢」, which otherwise
+    looks like a context follow-up to every other bot in the
+    thread.  A structured @ of another member, a structured
+    marker for another member, a hand-typed @ of anyone other
+    than this bot, another member named as vocative, or a
+    third-person hand-off （「你问问他」) therefore suppresses
+    context/keyword waking.  An explicit @ or name call to this
+    bot is handled separately and is unaffected.
+    """
     mentions = [entry for entry in (data.get("mentions") or [])
                 if isinstance(entry, dict)]
-    if mentions and not any(entry.get("is_you") is True
-                            for entry in mentions):
+    if mentions and not any(
+            entry.get("is_you") is True
+            or (bot_id and str(entry.get("id")) == str(bot_id))
+            for entry in mentions):
+        return True
+    marker_ids = re.findall(r"<@!?([^>]+)>", text or "")
+    if marker_ids and not any(
+            bot_id and marker_id == str(bot_id)
+            for marker_id in marker_ids):
         return True
     clean = re.sub(r"<@[^>]+>", "", text or "").strip()
-    others = [other for other in _OTHER_MEMBER_NAMES
-              if other not in bot_names()]
-    for other in others:
-        if re.search(r"[@＠]\s*" + re.escape(other), clean):
+    own_names = tuple(name for name in bot_names() if name)
+    # Any hand-typed @ token that is not this bot is an explicit
+    # address to someone else, including people outside the known
+    # team roster （「@涛哥-空空 你呢」).
+    for token in re.findall(r"[@＠]\s*([^\s@＠，,：:、？?！!；;]+)",
+                            clean):
+        token = token.strip("。．.）)】]")
+        if token and not any(token == name or token.startswith(name)
+                             for name in own_names):
             return True
+    others = [other for other in _OTHER_MEMBER_NAMES
+              if other not in own_names]
+    for other in others:
         if clean.startswith(other):
             after = clean[len(other):].lstrip(" \t")
             if not after or after[0] in "，：、？！,:?!你请" \
@@ -1821,6 +1843,10 @@ def _keyword_obvious_other_addressee(data: dict, text: str) -> bool:
     if any(marker in clean for marker in _THIRD_PERSON_REDIRECTS):
         return True
     return False
+
+
+# Backwards-compatible name: the guard now covers context too.
+_keyword_obvious_other_addressee = _explicit_other_addressee
 
 
 def _group_message_addressed(data: dict, bot_id: str | None,
@@ -1862,14 +1888,17 @@ def _group_message_addressed(data: dict, bot_id: str | None,
         for key in ("member_openid", "user_openid")
     }
     owner_headless = bool(owner_id) and owner_id in sender_ids
-    if not at and not name and owner_headless:
+    # Hard guard: an explicit @ of someone else is never a
+    # headless context/keyword call to this bot, even when the
+    # sender is 涛爸 and the recent thread involves this bot.
+    explicit_other = _explicit_other_addressee(data, content, bot_id)
+    if not at and not name and owner_headless and not explicit_other:
         context = context_addresses_bot(content, recent or [])
         clean = re.sub(r"<@[^>]+>", "", content)
         # Headless means no @ and no bot name anywhere: a
         # third-person name mention is not a keyword trigger.
         if not any(bot_name and bot_name in clean
-                   for bot_name in bot_names()) \
-                and not _keyword_obvious_other_addressee(data, content):
+                   for bot_name in bot_names()):
             keyword_hits = keywords_mod.match_keywords(
                 state, clean, bot_names=bot_names(), now=now)
     keyword = bool(keyword_hits)

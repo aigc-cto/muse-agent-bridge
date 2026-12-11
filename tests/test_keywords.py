@@ -345,6 +345,78 @@ class TestHeadlessOwnerOnly(KeywordCase):
             self.assertFalse(item["mentioned"]["keyword"], data)
 
 
+class TestExplicitOtherAddresseeGuard(KeywordCase):
+    """@别人时，其他 bot 不得靠 context/keyword 抢答。"""
+
+    def _seed_call(self, state, bot_name):
+        qq_adapter.ingest_group_at(
+            state,
+            _data("P1", f"{bot_name}，升级好了吗", sender=OWNER,
+                  mentions=[{"id": "BOT_MEMBER", "is_you": True}]),
+            now=999.0)
+
+    def test_selected_at_moon_does_not_wake_xizai_but_wakes_moon(self):
+        with mock.patch.dict(os.environ,
+                             {"QQ_BRIDGE_BOT_NAMES": "曦仔"}):
+            state = self.state()
+            self._seed_call(state, "曦仔")
+            item = qq_adapter.ingest_group_message(
+                state,
+                _data("M1", "<@MOON_MEMBER> 你呢", sender=OWNER,
+                      mentions=[{"id": "MOON_MEMBER",
+                                 "is_you": False}]),
+                "XIZAI_BOT_ID", now=1000.0)
+            self.assertEqual(item["status"], "done")
+            self.assertEqual(item["done_reason"], "context-only")
+            self.assertFalse(item["mentioned"]["context"])
+            self.assertFalse(item["mentioned"]["keyword"])
+            self.assertFalse(item["mentioned"]["addressed"])
+
+        with mock.patch.dict(os.environ,
+                             {"QQ_BRIDGE_BOT_NAMES": "小月亮"}):
+            state = self.state()
+            item = qq_adapter.ingest_group_message(
+                state,
+                _data("M1", "<@MOON_MEMBER> 你呢", sender=OWNER,
+                      mentions=[{"id": "MOON_MEMBER",
+                                 "is_you": True}]),
+                "MOON_BOT_ID", now=1000.0)
+            self.assertEqual(item["status"], "pending")
+            self.assertTrue(item["mentioned"]["at"])
+            self.assertTrue(item["mentioned"]["addressed"])
+
+    def test_selected_or_hand_at_other_suppresses_context_and_keyword(self):
+        cases = [
+            _data("M1", "<@MOON_MEMBER> 你呢", sender=OWNER,
+                  mentions=[{"id": "MOON_MEMBER", "is_you": False}]),
+            _data("M2", "<@MOON_MEMBER> 云桥你看看", sender=OWNER,
+                  mentions=[{"id": "MOON_MEMBER", "is_you": False}]),
+            _data("M3", "@小月亮 你呢", sender=OWNER),
+            _data("M4", "@小月亮 云桥你看看", sender=OWNER),
+            _data("M5", "@涛哥-空空 云桥你看看", sender=OWNER),
+        ]
+        for data in cases:
+            state = self.state()
+            self._seed_call(state, "小平安")
+            item = qq_adapter.ingest_group_message(
+                state, data, "BOT_ID", now=1000.0)
+            self.assertEqual(item["status"], "done", data)
+            self.assertEqual(item["done_reason"], "context-only", data)
+            self.assertFalse(item["mentioned"]["context"], data)
+            self.assertFalse(item["mentioned"]["keyword"], data)
+            self.assertFalse(item["mentioned"]["addressed"], data)
+
+    def test_owner_headless_followup_still_wakes_xiaopingan(self):
+        state = self.state()
+        self._seed_call(state, "小平安")
+        item = qq_adapter.ingest_group_message(
+            state, _data("M1", "你呢，部署了吗？", sender=OWNER),
+            "BOT_ID", now=1000.0)
+        self.assertEqual(item["status"], "pending")
+        self.assertTrue(item["mentioned"]["context"])
+        self.assertTrue(item["mentioned"]["addressed"])
+
+
 class TestReplyReferenceLabel(KeywordCase):
     """Replies @ the sender and identify the original message."""
 
