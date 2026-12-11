@@ -429,3 +429,7 @@ def main():
                 daemon=True).start()
         log("claimed batch %s count=%s tier=%d inflight=%d"
             % (name, count, tier, len(inflight)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

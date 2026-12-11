@@ -4,6 +4,7 @@ decision (>30s stale, 5s check, no agent wake)."""
 import importlib.util
 import json
 import os
+import pathlib
 import sys
 import tempfile
 import time
@@ -131,6 +132,11 @@ class ParallelTierDedupe(unittest.TestCase):
 
     def test_max_inflight_default(self):
         self.assertGreaterEqual(self.loop.MAX_INFLIGHT, 3)
+
+    def test_main_entrypoint_present(self):
+        src = pathlib.Path(HOOKS, "qq-responder-loop.py").read_text(
+            encoding="utf-8")
+        self.assertIn('if __name__ == "__main__":', src)
 
 
 if __name__ == "__main__":
