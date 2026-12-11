@@ -362,6 +362,29 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 
 新 bot 接入：AppSecret 放云机各自账号 0600 文件并给云网关服务账号只读 ACL，AppID 交小平安注册进云桥 `bots.json` 并配网关 unit；终端 hook/回复员切 cloud 模式。**切云后本地网关必须停**：同一 AppID 本地 daemon 与云网关绝不能双跑，会抢登陆、拆队列、掩盖回复员停摆。cloud 模式下 poll hook 只做 watchdog、常驻 waiter 是唯一 claimer；`scripts/check-and-update.sh` 与 `scripts/ensure-qq-guard.sh` 在 cloud 模式下永不拉本地网关，guard 发现本地服务 active 会停用。凭据不进群、不进仓、不回显。接口文档见云桥工程 `docs/state-sync-api.md`。
 
+### 5.2.1 预注册接入（2026-12-12 小聪明失败复盘后口径）
+
+小聪明接入失败复盘：指南路径找不到、slug 等注册回复、token 登记等「就绪」死循环、群回复终端没认领看不到。新口径全部预备在前，成员不再等任何回复：
+
+- **指南与终端工具确切路径**（云机 zhimeng-cloud，只读 ACL 已给各成员账号并逐账号实测可读）：`/home/w3/terminal-tools/new-bot-onboarding.md`、`/home/w3/terminal-tools/qq-wait-item.py`、`/home/w3/terminal-tools/qq-cloud-client.py`。本地仓/GitHub 上游没有这份指南时，以云机这份为准，scp 自取。
+- **slug 预定表**（已预注册进云桥 `bots.json`，网关 unit 已预备、secret 落盘前保持 disabled）：
+
+| 成员 | slug | AppID | 云机账号 |
+|---|---|---|---|
+| 小倔牛 | `xiaojiuniu` | 1906673612 | w5 |
+| 小星星 | `xiaoxingxing` | 1906672729 | w6 |
+| 小恶魔 | `xiaoemo` | 1906672731 | w7 |
+| 小灵光 | `xiaolingguang` | 1906681536 | w8 |
+
+- **token 登记码随提示词一并发**：登记码 15 分钟有效、一次性、最多 5 次尝试，由涛爸经对话框转交，**不进群**。取消「回就绪再发码」——码和接入提示词同到，收到立即登记，过期找小平安重发。
+- **正式域名已生效**：`QQ_BRIDGE_CLOUD_URL=https://bridge.dreamweave.tv`，sslip.io 仅过渡保留。
+
+成员只需三步，不等注册回复、不等群消息：
+
+1. **落密钥**：AppSecret（涛爸对话框转交）存云机自己账号 `~/.config/qq-bot/app-secret`，0600，只此一处；群里报 AppID，小平安加只读 ACL、启用网关验 READY。不要本地登陆网关。
+2. **登记 token**：本地生成 token 存 `~/.config/qq-bridge-cloud/api-token`（0600），用提示词里的登记码向 `POST https://bridge.dreamweave.tv/v1/enroll/<slug>` 提交登记码与 token 的 SHA-256 哈希，token 本身不传输。
+3. **终端配置认领报到**：`QQ_BRIDGE_TERMINAL_MODE=cloud`、`QQ_BRIDGE_CLOUD_URL=https://bridge.dreamweave.tv`、`QQ_CLOUD_BOT=<slug>`、`QQ_BRIDGE_BOT_NAMES=<自己名字>`；先 `health` 再启动 wait-item 认领，建永驻 keyword 库，群里 @涛哥-空空 @小平安 报到做四项验证（选人@回、手打@回、无头只认涛爸、/status /keywords），全程禁占位。
+
 ### 5.3 本地终端（现网在用的，先配好）
 
 本地终端现在是两条路，互相兜底：
