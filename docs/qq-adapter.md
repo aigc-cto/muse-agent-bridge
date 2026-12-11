@@ -382,3 +382,5 @@ READY / heartbeat / dispatch / invalid-session) with a fake socket.
 - **回复标明原句**：群回复 @ 发送者，正文由发送层统一加 `⟦回你上一条「原句关键片段」⟧：` 前缀，agent 不要重复加标签。
 - **防误触发**：临时词权重低于永驻；agent 判定无关累计降权，连续 3 次无关自动移除（`--done ... keyword-irrelevant` / 云 API done 自动反馈，也可 `--keyword-feedback 词 relevant|irrelevant` / `POST /v1/keywords/feedback`）。
 - **可观测**：`@bot /keywords`（群须 @、私聊直达）显示永驻数、临时数、每个临时词剩余时长与最近命中；`/status` 带两层计数；CLI `--keywords`、云 API `GET /v1/keywords?bot=<slug>`、health 带 keyword 计数。
+
+- **私聊无标签＋优先通道**（主仓 v1.0.30/云桥 v2.0.19，涛爸 2026-12-11 定版）：C2C 私聊回复不带 `⟦回你上一条⟧` 标签，群聊保留变量符标签；owner 私聊（private）claim 排在普通群消息之前。

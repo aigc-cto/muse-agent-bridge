@@ -143,6 +143,22 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(item["claimed_at"], 1000.0)
             self.assertIsNotNone(item["received_at"])
 
+    def test_owner_private_claims_ahead_of_group_backlog(self):
+        # 涛爸 2026-12-11: owner C2C 优先通道，不排普通群消息后。
+        state = {}
+        for i in range(3):
+            queue_core.enqueue(
+                state, platform="qq", external_id=f"G{i}",
+                chat_id="GROUP", chat_type="group",
+                text=f"group {i}", now=1000.0 + i)
+        queue_core.enqueue(
+            state, platform="qq", external_id="P1",
+            chat_id="OWNER", chat_type="private",
+            text="dm", now=2000.0)
+        batch = queue_core.claim_batch(state, platform="qq", now=2001.0)
+        self.assertEqual(
+            [item["external_id"] for item in batch["items"]], ["P1"])
+
     def test_claim_blocked_while_batch_in_flight(self):
         state = {}
         enqueue_n(state, 4)

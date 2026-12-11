@@ -363,7 +363,8 @@ def claim_batch(
 
     The batch is a single conversation lane: when ``platform`` is
     given, only that platform's items are eligible. Eligible items
-    are considered in received order, and the batch takes the lane
+    are considered owner-C2C (private) first, then in received
+    order, and the batch takes the lane
     of the FIRST eligible item whose (platform, chat_id) lane has
     nothing in flight; up to ``batch_size`` items of that lane are
     claimed, in received order.
@@ -414,7 +415,14 @@ def claim_batch(
         and item["replied_at"] is None
         and (platform is None or item["platform"] == platform)
     ]
-    pending.sort(key=lambda item: item["received_at"])
+    # Owner C2C (chat_type private; only the owner is ingested on
+    # that lane) claims ahead of ordinary group items, however old
+    # the group backlog is (涛爸 2026-12-11: 私聊反应慢). Within a
+    # lane, received order is kept.
+    pending.sort(key=lambda item: (
+        0 if (item.get("platform") == "qq"
+              and item.get("chat_type") == "private") else 1,
+        item["received_at"]))
     if not pending:
         return None
     busy_lanes = {

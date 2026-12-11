@@ -492,6 +492,25 @@ class TestReplyReferenceLabel(KeywordCase):
             self.assertEqual(out.count("回你上一条"), 1)
         self.assertEqual(c, "⟦回你上一条「收到」⟧：好的")
 
+    def test_private_reply_has_no_label(self):
+        # 涛爸 2026-12-11: C2C 私聊不需要引用上一条；群聊保留标签。
+        item = {"text": "收到", "chat_type": "private",
+                "sender_name": "涛哥-空空"}
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(item, "私聊通了就好。"),
+            "私聊通了就好。")
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(
+                item, "⟦回你上一条「收到」⟧：私聊通了就好。"),
+            "私聊通了就好。")
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(
+                item, "回你上一条「收到」：私聊通了就好。"),
+            "私聊通了就好。")
+        group = {"text": "收到", "chat_type": "group"}
+        self.assertIn("⟦回你上一条「收到」⟧：",
+                      qq_adapter._labelled_reply_text(group, "好"))
+
     def test_marker_segment_mid_text_stripped_from_snippet(self):
         item = {"text": "看看 ⟦回你上一条「旧」⟧ 这个"}
         out = qq_adapter._labelled_reply_text(item, "好")

@@ -416,7 +416,7 @@ class TestSendFencedAutoMention(unittest.TestCase):
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
         self.assertEqual(
             body["markdown"]["content"],
-            "⟦回你上一条「hi」⟧：hi there")
+            "hi there")  # C2C 无标签（涛爸 2026-12-11）
         self.assertNotIn("content", body)
 
 

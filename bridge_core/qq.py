@@ -522,8 +522,17 @@ def _reply_reference_snippet(item: dict | None) -> str:
 
 
 def _labelled_reply_text(item: dict | None, text: str) -> str:
-    """Prefix ``text`` with the original-message label, once only."""
+    """Prefix group replies with the original-message label, once only.
+
+    C2C private replies carry NO label (涛爸 2026-12-11: 私聊不需要
+    引用上一条): any label the agent added anyway is stripped, as is
+    a leading structured @ (nobody to @ in a DM). Group replies keep
+    the ⟦回你上一条「…」⟧ marker label.
+    """
     body = str(text or "")
+    if (item or {}).get("chat_type") == "private":
+        body = re.sub(r"^\s*(?:<@[^>]+>\s*)+", "", body)
+        return _strip_reply_labels(body).strip()
     sender_name = str((item or {}).get("sender_name") or "").strip()
     if sender_name:
         # The send layer adds one structured @ for the sender. Drop
@@ -2427,11 +2436,17 @@ def _payload_item(state: dict, item: dict, expired_ids: set,
     mentioned = view["mentioned"] if isinstance(
         view["mentioned"], dict) else {}
     view["keyword_hits"] = mentioned.get("keyword_hits") or []
-    view["reply_instruction"] = (
-        "when replying, @ the sender and identify which message "
-        "you are answering; the bridge send layer automatically "
-        "prefixes ⟦回你上一条「original key fragment」⟧： and @s the "
-        "sender, so do not add a second label")
+    if item.get("chat_type") == "private":
+        view["reply_instruction"] = (
+            "C2C private reply: answer directly, no @ and no "
+            "⟦回你上一条⟧ quote label (the send layer strips any "
+            "label); owner DMs claim on the priority lane")
+    else:
+        view["reply_instruction"] = (
+            "when replying, @ the sender and identify which message "
+            "you are answering; the bridge send layer automatically "
+            "prefixes ⟦回你上一条「original key fragment」⟧： and @s the "
+            "sender, so do not add a second label")
     if mentioned.get("keyword") and not mentioned.get("at") \
             and not mentioned.get("name"):
         view["addressing_instruction"] = (
@@ -3067,7 +3082,9 @@ def _coalesce_ready(state: dict, now: float | None = None) -> bool:
     ]
     if not pending:
         return False
-    pending.sort(key=lambda it: it.get("received_at") or 0)
+    pending.sort(key=lambda it: (
+        0 if it.get("chat_type") == "private" else 1,
+        it.get("received_at") or 0))  # owner C2C priority lane
     busy_lanes = {
         (it.get("platform"), it.get("chat_id"))
         for it in queue if it.get("status") in ("claimed", "sending")
