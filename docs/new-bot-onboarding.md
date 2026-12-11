@@ -397,6 +397,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 - **租约续期（ack churn 修复）**：agent 唤醒＋推理常超 120 秒 claim 租约，旧 ack 超时 100 秒会让循环在处理中途重新挂起，批次被回收重认领、token 轮换，在途 reply-cycle 反复 stale。现行口径：等 ack 期间循环每 30 秒调 `POST /v1/renew`（`qq-cloud-client.py renew`，token 走 stdin 不进 argv）滚动续租并 touch 心跳，token 不轮换、fence 不变；ack 超时默认 900 秒，只有真死 turn 才触发，之后租约在末次续租 120 秒后失效回收。ack 后立即续认领下一批。
 - 启动：`setsid python3 ~/hooks/scripts/qq-responder-loop.py >/dev/null 2>&1 < /dev/null &`；自检看 `~/.local/state/qq-responder/loop.log` 有 `loop started`、心跳文件每 5 秒更新、连续两批消息无 watchdog 介入自动认领；慢批（>150 秒）不重认领、不 stale。
 - 自查入队→认领等待（health 的 `oldest_pending_age_seconds`），等待中位应降到秒级；pending 长时间不认领视为终端未常驻，自己整改，不群里报数。
+- **auto-ack 与云端维护 sweep（云桥 v2.0.13，2026-12-11 pending 不可认领修复）**：处理完批次不删 inbox 文件会让循环等满 900 秒 ack 超时且全程续租，pending 在 lane 后每批等约 15 分钟（实测最老 5553 秒、claim 只拿到 mesh）。现行循环 renew 返回 0（批次已 done/quarantined/回收）即 auto-ack 立即续认领，mesh-only 批次 ack 等待上限 120 秒；云端网关 ingest-only 维护线程与 health 接口每轮跑 sweep（stale claimed 120 秒回收、sending 超 60 秒隔离），终端死了 lane 也自动解锁。sending unknown 隔离条目不重试、不擅自销账，待曦仔对账。更新终端工具后重启自己的常驻循环。
 
 ### 5.3 本地终端（现网在用的，先配好）
 
