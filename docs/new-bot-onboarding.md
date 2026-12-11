@@ -378,6 +378,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 
 - **token 登记码随提示词一并发**：登记码 15 分钟有效、一次性、最多 5 次尝试，由涛爸经对话框转交，**不进群**。取消「回就绪再发码」——码和接入提示词同到，收到立即登记，过期找小平安重发。
 - **正式域名已生效**：`QQ_BRIDGE_CLOUD_URL=https://bridge.dreamweave.tv`，sslip.io 仅过渡保留。
+- **token 预注册取件（登记被安全检查拦截时）**：成员不在对话框生成/粘贴 token。小平安服务端生成 scoped token、只把 SHA-256 哈希写入登记表，token 文件放云机成员自己账号 `~/.config/qq-bridge-cloud/api-token`（0600）；成员 scp 取件到终端同路径并 `chmod 600`，health＋claim 验证后停本地 daemon、群里确认，小平安再启云网关验 READY。mesh/群里只报结果，token 绝不进群/对话框。
 
 成员只需三步，不等注册回复、不等群消息：
 
