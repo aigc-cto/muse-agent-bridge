@@ -1,0 +1,253 @@
+"""Wait for a new platform=qq status=claimed item in bridge state.
+
+Polls state.json every 1s (tight, in-process). Prints one JSON line for
+the first NEW claimed QQ item and exits 0. Prints TIMEOUT and exits 0
+if nothing new within MAX_WAIT seconds. Seen external_ids persist in
+~/.local/state/qq-responder/seen.json so a restart does not re-emit
+old items. Persistent location: this script lives in ~/hooks/scripts
+(not /tmp) so a VM restart does not wipe it.
+"""
+import json
+import os
+import sys
+import time
+
+STATE = os.path.expanduser(
+    "~/workspace/muse-agent-bridge/bridge_core/state.json")
+SEEN_FILE = os.path.expanduser("~/.local/state/qq-responder/seen.json")
+POLL = 0.2
+MAX_WAIT = float(os.environ.get("QQ_WAIT_MAX", "300"))
+
+sys.path.insert(0, os.path.expanduser("~/workspace/muse-agent-bridge"))
+try:
+    from bridge_core import checkpoint as checkpoint_mod
+except Exception:  # checkpoint module unavailable: fall back to plain reads
+    checkpoint_mod = None
+try:
+    from bridge_core import qq as qq_adapter
+    from bridge_core.store import JsonStateStore
+except Exception:  # adapter/store unavailable: skip context-no-reply close
+    qq_adapter = None
+    JsonStateStore = None
+
+
+def load_seen():
+    try:
+        with open(SEEN_FILE, encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+
+def save_seen(seen):
+    try:
+        os.makedirs(os.path.dirname(SEEN_FILE), exist_ok=True)
+        with open(SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(seen), f)
+    except OSError:
+        pass
+
+
+def load_state():
+    with open(STATE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _cloud_client():
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "qq-cloud-client.py")
+    spec = importlib.util.spec_from_file_location("qq_cloud_client", path)
+    client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(client)
+    return client
+
+
+def _cloud_main():
+    """Cloud terminal mode (default; QQ_BRIDGE_TERMINAL_MODE=local
+    opts out): poll the cloud API /v1/claim and the bot-message
+    mesh. Set QQ_BRIDGE_CLOUD_URL=https://... for direct HTTPS
+    (no SSH tunnel); unset keeps the legacy SSH-tunnel transport.
+    Latency shape: claim runs on the main thread so the
+    cloud client's keep-alive connection is actually reused (the
+    old per-loop ThreadPool created a fresh thread + connection
+    every 0.2s); mesh is fetched at most every 2s and never blocks
+    a claimed batch; heartbeat touches at most every 5s instead of
+    writing a file every poll.  Mesh messages are emitted un-acked;
+    the agent acks after handling (at-least-once)."""
+    client = _cloud_client()
+    deadline = time.time() + MAX_WAIT
+    batch_size = int(os.environ.get("QQ_BRIDGE_BATCH_SIZE", "3"))
+    last_heartbeat = 0.0
+    last_mesh = 0.0
+    while time.time() < deadline:
+        now = time.time()
+        if qq_adapter is not None and now - last_heartbeat >= 5:
+            try:
+                qq_adapter.touch_heartbeat("intake")
+            except Exception:
+                pass
+            last_heartbeat = now
+        try:
+            payload = client.call(
+                "POST", "/v1/claim",
+                {"bot": client.BOT, "batch_size": batch_size})
+        except Exception:
+            time.sleep(POLL)
+            continue
+        if payload.get("count"):
+            payload["terminal_mode"] = "cloud"
+            payload["bot_messages"] = []
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+            return 0
+        if now - last_mesh >= 2:
+            last_mesh = now
+            try:
+                mesh = client.call(
+                    "POST", "/v1/bot-message/fetch",
+                    {"to_bot": client.BOT, "limit": 20})
+            except Exception:
+                mesh = {}
+            messages = mesh.get("messages") or []
+            if messages:
+                payload["terminal_mode"] = "cloud"
+                payload["bot_messages"] = messages
+                print(json.dumps(payload, ensure_ascii=False),
+                      flush=True)
+                return 0
+        time.sleep(POLL)
+    print("TIMEOUT", flush=True)
+    return 0
+
+
+def main():
+    # Cut over to cloud bridge 2026-12-11: cloud is the default.
+    # Local mode only when explicitly QQ_BRIDGE_TERMINAL_MODE=local.
+    # (Missing env var previously fell back to local and stalled
+    # cloud pending items unclaimed.)
+    if os.environ.get("QQ_BRIDGE_TERMINAL_MODE", "cloud") != "local":
+        return _cloud_main()
+    seen = load_seen()
+    deadline = time.time() + MAX_WAIT
+    while time.time() < deadline:
+        try:
+            state = load_state()
+        except Exception:
+            time.sleep(POLL)
+            continue
+        for item in state.get("queue", []) or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("platform") != "qq":
+                continue
+            if item.get("status") != "claimed":
+                continue
+            eid = str(item.get("external_id") or "")
+            if not eid or eid in seen:
+                continue
+            # Wake determination (v1.0.6 @/name, v1.0.8 + context):
+            # only an addressed item wakes — @, name-with-context-
+            # pointing-at-the-bot, or context-directed (no @, no
+            # name, but the recent thread shows the message is aimed
+            # at the bot). Context-only items are closed at ingest as
+            # done and never claim; this is a defensive second gate.
+            # An item queued before v1.0.6 carries no `mentioned`
+            # field — it was claimed under the old rules, so it was
+            # addressed.
+            mentioned = item.get("mentioned")
+            if isinstance(mentioned, dict) \
+                    and not mentioned.get("addressed"):
+                seen.add(eid)
+                save_seen(seen)
+                continue
+            # Step 2 of the three-step rule (v1.0.8): a claimed
+            # context-addressed item that needs no reply is closed
+            # here (done, reason context-no-reply) and never woken.
+            # The close goes through a transaction so it persists;
+            # a failure to close falls through to emitting (never
+            # lose a wake over a close error).
+            if qq_adapter is not None and JsonStateStore is not None \
+                    and isinstance(mentioned, dict) \
+                    and mentioned.get("context") \
+                    and not mentioned.get("at") \
+                    and not mentioned.get("name"):
+                closed = False
+                try:
+                    store = JsonStateStore(STATE)
+                    with store.transaction() as _state:
+                        qq_adapter._ensure_adapter_state(_state)
+                        fresh = [
+                            it for it in _state.get("queue", [])
+                            if isinstance(it, dict)
+                            and str(it.get("external_id") or "") == eid
+                        ]
+                        if fresh and not qq_adapter.filter_context_no_reply(
+                                _state, fresh):
+                            closed = True
+                except Exception:
+                    closed = False
+                if closed:
+                    seen.add(eid)
+                    save_seen(seen)
+                    continue
+            seen.add(eid)
+            save_seen(seen)
+            rec = {
+                "external_id": eid,
+                "claim_token": item.get("claim_token"),
+                "text": item.get("text"),
+                "sender_name": item.get("sender_name"),
+                "chat_id": item.get("chat_id"),
+                "chat_type": item.get("chat_type"),
+                "date": item.get("date"),
+                "item_class": item.get("item_class"),
+                # Addressing verdict (v1.0.6 @/name, v1.0.8 + context):
+                # {"at", "name", "context", "addressed"} — how this
+                # item called the bot. Missing on items queued before
+                # v1.0.6.
+                "mentioned": mentioned,
+                # Inbound images (v1.0.5): metadata + local path per
+                # image, so the responder knows a picture arrived and
+                # where the file is. Empty for text-only items.
+                "images": item.get("images") or [],
+            }
+            # Context checkpoint (v1.0.4): attach the summary of
+            # everything processed before the checkpoint plus the
+            # increment (items after the checkpoint in this chat, so
+            # the responder reads summary + increment instead of
+            # re-reading the full state.json on every wake). A
+            # missing/corrupt checkpoint yields None + full increment
+            # (fallback to a full read); advancing only ever covers
+            # done items, so a failed batch is never skipped.
+            rec["context_summary"] = None
+            rec["context_increment"] = []
+            if checkpoint_mod is not None:
+                try:
+                    checkpoint_mod.maybe_advance(state)
+                    cp = checkpoint_mod.load_checkpoint()
+                    # v1.0.8: bounded increment (cap + roll into the
+                    # summary, short display ids) with this item
+                    # excluded by full id (the increment views carry
+                    # short ids, so the comparison happens inside).
+                    summary, inc = checkpoint_mod.bounded_incremental_context(
+                        state, cp, item.get("chat_id"), exclude={eid})
+                    rec["context_summary"] = summary
+                    rec["context_increment"] = inc
+                except Exception:
+                    rec["context_summary"] = None
+                    rec["context_increment"] = []
+            # Wake heartbeat (v1.0.8 watchdog): the reply path is alive.
+            if qq_adapter is not None:
+                try:
+                    qq_adapter.touch_heartbeat("wake", eid)
+                except Exception:
+                    pass
+            print(json.dumps(rec, ensure_ascii=False), flush=True)
+            return 0
+        time.sleep(POLL)
+    print("TIMEOUT", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

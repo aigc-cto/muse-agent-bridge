@@ -5,20 +5,26 @@
 #
 # Run from cron (e.g. every 30 minutes). Checks the remote VERSION
 # on GitHub; when a newer release exists, pulls it (fast-forward
-# only, refuses when the working tree is dirty) and restarts the QQ
-# gateway daemon so the new code takes effect. Telegram daemon is
-# restarted too when it is running. All output goes to the log file;
-# nothing is printed on a no-op check.
+# only, refuses when the working tree is dirty). Cloud terminal mode
+# is the default after cutover: update code only and NEVER restart
+# or start the local QQ gateway daemon (the cloud gateway owns the
+# AppID login; the resident qq-wait-item waiter is the sole local
+# claimer). Only explicit QQ_BRIDGE_TERMINAL_MODE=local restarts a
+# local gateway. Telegram daemon is restarted too when it is
+# running. All output goes to the log file; nothing is printed on a
+# no-op check.
 #
 # Env overrides:
 #   BRIDGE_REPO_DIR   repo checkout (default: this script's parent dir)
 #   BRIDGE_LOG        log file (default: ~/.local/state/bridge-update.log)
 #   BRIDGE_QQ_APP_ID  QQ bot app id (default: 1906664369)
+#   QQ_BRIDGE_TERMINAL_MODE  cloud (default) or local
 
 set -u
 REPO_DIR="${BRIDGE_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 LOG="${BRIDGE_LOG:-$HOME/.local/state/bridge-update.log}"
 QQ_APP_ID="${BRIDGE_QQ_APP_ID:-1906664369}"
+TERMINAL_MODE="${QQ_BRIDGE_TERMINAL_MODE:-cloud}"
 export PYTHONPATH="${PYTHONPATH:-$HOME/.local/lib/python3.12/site-packages}"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
@@ -42,9 +48,16 @@ if [ "$CHANGED" != "True" ]; then
     log "no code change after pull"
     exit 0
 fi
-log "code updated, restarting daemons"
+log "code updated"
 
 restart_qq() {
+    # Explicit local mode only. Prefer systemd when the unit exists
+    # so Restart=always cannot race a manual nohup copy.
+    if systemctl cat qq-bridge.service >/dev/null 2>&1; then
+        systemctl restart qq-bridge.service
+        log "qq daemon restarted via systemd"
+        return
+    fi
     local pid
     pid="$(pgrep -f "python3 -m bridge_core.qq --app-id $QQ_APP_ID" | head -1)"
     if [ -n "$pid" ]; then
@@ -55,7 +68,11 @@ restart_qq() {
         --app-id "$QQ_APP_ID" >> /tmp/qq-daemon-update.log 2>&1 &
     log "qq daemon restarted (old pid ${pid:-none})"
 }
-restart_qq
+if [ "$TERMINAL_MODE" = "local" ]; then
+    restart_qq
+else
+    log "cloud terminal mode: local qq gateway left stopped; waiter only"
+fi
 
 # Telegram daemon, when one is running.
 TG_PID="$(pgrep -f 'python3 -m bridge_core.telegram' | head -1)"

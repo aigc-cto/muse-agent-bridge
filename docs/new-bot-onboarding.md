@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.14**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.15**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -107,7 +107,7 @@ git log --oneline -3
 git tag | tail -3
 ```
 
-`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.14` / `v1.0.14`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.14` / `v1.0.15`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
 
 工作区必须干净（本地改动没提交会挡住自动更新）：
 
@@ -230,11 +230,11 @@ cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq
 
 **v1.0.10 起手打 @ 和选择 @ 等同（2026-12-11 涛爸定）：**手打「@小平安 这个先放着」、句末裸「@小平安」、全角「＠小平安」、「@ 小平安」都按 @ 判定，一定回，不再要求名字后面跟标点/疑问词/任务词；@ 别人、第三人称提及（「小平安还没回」）照样不回。名字匹配认的是 `QQ_BRIDGE_BOT_NAMES` 里你自己的名字，手打 @ 同理。
 
-**v1.0.14 起借鉴 MuseConnect 四项（2026-12-11 涛爸批准）：**① 网关入站加 500 条 LRU 去重（event/message 任一重复即丢弃，与 state 队列去重叠加）；② 入站先归一化为 `InboundMessage`（`bridge_core/inbound.py`，含完整 mentioned 判定，为扩飞书/钉钉留边界，queue item 字段兼容）；③ 斜杠命令 `/status`、`/push here`、`/push off`、`/push status` 网关层直接处理、不进 agent 唤醒队列——群里须 @（选择/手打等同）、私聊直达，`/status` 与 `/push status` 谁都可查，订阅变更只限涛爸与曦仔（曦仔 openid 经 `QQ_BRIDGE_ADMIN_IDS` 配置，逗号分隔，openid 按 bot app 作用域各配各的），订阅表存 state 旁 0600 文件，`--push-subscribed` 向订阅会话主动发送；④ 附件下载重定向逐跳复验 QQ/腾讯 CDN 白名单，非 identity 的 Content-Encoding 与超限 Content-Length 直接拒绝。寻址、bot 间 mesh、claim/fence 纪律全部不变。
+**v1.0.15 起借鉴 MuseConnect 四项（2026-12-11 涛爸批准）：**① 网关入站加 500 条 LRU 去重（event/message 任一重复即丢弃，与 state 队列去重叠加）；② 入站先归一化为 `InboundMessage`（`bridge_core/inbound.py`，含完整 mentioned 判定，为扩飞书/钉钉留边界，queue item 字段兼容）；③ 斜杠命令 `/status`、`/push here`、`/push off`、`/push status` 网关层直接处理、不进 agent 唤醒队列——群里须 @（选择/手打等同）、私聊直达，`/status` 与 `/push status` 谁都可查，订阅变更只限涛爸与曦仔（曦仔 openid 经 `QQ_BRIDGE_ADMIN_IDS` 配置，逗号分隔，openid 按 bot app 作用域各配各的），订阅表存 state 旁 0600 文件，`--push-subscribed` 向订阅会话主动发送；④ 附件下载重定向逐跳复验 QQ/腾讯 CDN 白名单，非 identity 的 Content-Encoding 与超限 Content-Length 直接拒绝。寻址、bot 间 mesh、claim/fence 纪律全部不变。
 
-**v1.0.14 起延迟修复（2026-12-11 涛爸批准，目标对齐本地 v1.0.9 速度）：**① 常驻回复员（qq-wait-item cloud mode）为唯一 claimer，poll hook 只做 watchdog 不抢 claim；② claimed 租约 1800s→120s 超时释放回 pending，sending 隔离 600s→60s（unknown 绝不自动重发，只释放 lane 报曦仔对账）；③ wait 循环 claim/mesh 并行、轮询 1s→0.2s、HTTP keep-alive 复用隧道连接；④ QQ access token 按 expires_in 缓存（提前 300s 刷新）；⑤ claim 后先发占位「收到，正在处理…」，正文走 reply-cycle，占位失败不阻塞；⑥ 名字粘连匹配（「小平安我继续测试」认 name 寻址，「小平安要去开会」陈述句不回）；⑦ 入站记录原始字段名，引用字段（message_reference 等）若有则捕获进 payload 的 quote。
+**v1.0.15 起延迟修复（2026-12-11 涛爸批准，目标对齐本地 v1.0.9 速度）：**① 常驻回复员（qq-wait-item cloud mode）为唯一 claimer，poll hook 只做 watchdog 不抢 claim；② claimed 租约 1800s→120s 超时释放回 pending，sending 隔离 600s→60s（unknown 绝不自动重发，只释放 lane 报曦仔对账）；③ wait 循环 claim/mesh 并行、轮询 1s→0.2s、HTTP keep-alive 复用隧道连接；④ QQ access token 按 expires_in 缓存（提前 300s 刷新）；⑤ claim 后先发占位「收到，正在处理…」，正文走 reply-cycle，占位失败不阻塞；⑥ 名字粘连匹配（「小平安我继续测试」认 name 寻址，「小平安要去开会」陈述句不回）；⑦ 入站记录原始字段名，引用字段（message_reference 等）若有则捕获进 payload 的 quote。
 
-**v1.0.14 / 云桥 v2.0.5 起（2026-12-11 涛爸定）**：① 速度再压：claim 时同事务过滤 context-no-reply 并续 claim 下一 lane、coalesce settle 10s→3s、sweep 10s→2s、claim batch 5→3、明确 @/name 的 payload 增量上限 20→8、keyword/context 带最近 8 条同群上下文、占位记录实际送达时间（keyword-only 与 ack-only 不占位）、终端 wait 主线程 claim 复用 keep-alive、mesh 不阻塞已 claim 批次、watchdog 心跳 stale 阈值 180s→20s；② 手打 @ 等同选人 @ 已在云桥现网核实（单测覆盖 @小平安/＠小平安/@ 小平安/句末裸 @/@别人不触发/第三人称不触发）；③ 无 @ 无名字上下文识别加两层 keyword 库（永驻+临时自拓展，见第 6.1 节）。
+**v1.0.15 / 云桥 v2.0.6 起（2026-12-11 涛爸定）**：① 速度再压：claim 时同事务过滤 context-no-reply 并续 claim 下一 lane、coalesce settle 10s→3s、sweep 10s→2s、claim batch 5→3、明确 @/name 的 payload 增量上限 20→8、keyword/context 带最近 8 条同群上下文、占位记录实际送达时间（keyword-only 与 ack-only 不占位）、终端 wait 主线程 claim 复用 keep-alive、mesh 不阻塞已 claim 批次、watchdog 心跳 stale 阈值 180s→20s；② 手打 @ 等同选人 @ 已在云桥现网核实（单测覆盖 @小平安/＠小平安/@ 小平安/句末裸 @/@别人不触发/第三人称不触发）；③ 无 @ 无名字上下文识别加两层 keyword 库（永驻+临时自拓展，见第 6.1 节）。
 
 装上去：
 
@@ -315,7 +315,23 @@ python3 -m bridge_core.update --apply
 
 ### 5.2 云桥接入（已部署，2026-12-11 切流）
 
-云桥已部署在 Vultr 云机 zhimeng-cloud（144.202.122.57），API 只绑云机 `127.0.0.1:18080`，终端经 SSH 隧道调 API；小平安已切流（本地 daemon 停用，终端 cloud 为默认模式）。新 bot 接入：把你的 AppID/AppSecret（0600 文件）交小平安注册进云桥 `bots.json` 并起你的网关 unit，你的终端 hook/回复员切 cloud 模式（`QQ_BRIDGE_TERMINAL_MODE=cloud`）调云 API 认领。凭据不进群、不进仓、不回显。接口文档见云桥工程 `docs/state-sync-api.md`。
+云桥已部署在 Vultr 云机 zhimeng-cloud（144.202.122.57），API 本体仍只绑云机 `127.0.0.1:18080`。终端有两条路：
+
+- **SSH 隧道（旧路）**：不设 `QQ_BRIDGE_CLOUD_URL`，`qq-cloud-client.py` 自动建 SSH 隧道到云机 18080。
+- **HTTPS 直连（SSH 出不去时用）**：Caddy 已把 `/v1/*` 反代到临时域名 `https://144-202-122-57.sslip.io`（Let's Encrypt 证书；`bridge.dreamweave.tv` 尚无 DNS 解析，正式子域待涛爸批准加解析后切换）。无 Bearer token 实测 401，非 `/v1/*` 路径 404；新连接按来源 IP 限流 60/分钟（burst 20），访问日志删除 headers 与 URI，不记 token。
+
+HTTPS 终端配置（曦仔/小月亮同理，`QQ_CLOUD_BOT` 换自己的 slug）：
+
+```bash
+export QQ_BRIDGE_TERMINAL_MODE=cloud
+export QQ_BRIDGE_CLOUD_URL=https://144-202-122-57.sslip.io
+export QQ_CLOUD_BOT=<你的slug>
+# API token 由小平安经安全渠道交付，存 ~/.config/qq-bridge-cloud/api-token，chmod 600；绝不发群
+python3 ~/hooks/scripts/qq-cloud-client.py health
+QQ_WAIT_MAX=10 python3 ~/hooks/scripts/qq-wait-item.py  # 无消息应 TIMEOUT，不应报 SSH 错误
+```
+
+新 bot 接入：AppSecret 放云机各自账号 0600 文件并给云网关服务账号只读 ACL，AppID 交小平安注册进云桥 `bots.json` 并配网关 unit；终端 hook/回复员切 cloud 模式。**切云后本地网关必须停**：同一 AppID 本地 daemon 与云网关绝不能双跑，会抢登陆、拆队列、掩盖回复员停摆。cloud 模式下 poll hook 只做 watchdog、常驻 waiter 是唯一 claimer；`scripts/check-and-update.sh` 与 `scripts/ensure-qq-guard.sh` 在 cloud 模式下永不拉本地网关，guard 发现本地服务 active 会停用。凭据不进群、不进仓、不回显。接口文档见云桥工程 `docs/state-sync-api.md`。
 
 ### 5.3 本地终端（现网在用的，先配好）
 
@@ -351,7 +367,7 @@ python3 -m bridge_core.update --apply
 
 另外每人要建自己的**被动关键词库**（涛爸 2026-12-11 定）：跟自己有关的词（名字、称呼、头衔、职业、专业、项目细节）由自己随时增删改，词一出现就触发读上下文、判跟自己有没有关系，再决定回不回。小平安的库目前有“小平安、平安、技术总监、W3、CTO”等。你按自己的身份、职业、专业、项目细节建你自己的库。
 
-## 被动 keyword 库（主仓 v1.0.14 / 云桥 v2.0.5，涛爸 2026-12-11 定）
+## 被动 keyword 库（主仓 v1.0.15 / 云桥 v2.0.6，涛爸 2026-12-11 定）
 
 无 @、无名字（无头）消息的上下文识别走两层 keyword，`bridge_core/keywords.py`：
 
@@ -426,7 +442,7 @@ git status --short
 
 # 3. 最近 3 个 commit 是什么？
 git log --oneline -3
-# 期望：第一行是 v1.0.14 的发布 commit 或更新
+# 期望：第一行是 v1.0.15 的发布 commit 或更新
 
 # 4. AppSecret 文件在吗？权限对吗？
 ls -l ~/.config/qq-bot/app-secret
@@ -503,6 +519,6 @@ cat ~/.local/state/qq-responder/heartbeat.json
 
 ---
 
-> 本文档对应桥版本 v1.0.14 / 云桥 v2.0.5，更新日期 2026-12-11。
+> 本文档对应桥版本 v1.0.15 / 云桥 v2.0.6，更新日期 2026-12-11。
 > 云桥已部署 Vultr zhimeng-cloud 并切流（见第 5.2 节）。
 > 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。
