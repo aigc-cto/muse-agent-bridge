@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.15**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.16**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -107,7 +107,7 @@ git log --oneline -3
 git tag | tail -3
 ```
 
-`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.14` / `v1.0.15`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.16` / `v1.0.16`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
 
 工作区必须干净（本地改动没提交会挡住自动更新）：
 
@@ -236,6 +236,8 @@ cp ~/workspace/muse-agent-bridge/docs/systemd/qq-bridge.service.template /tmp/qq
 
 **v1.0.15 / 云桥 v2.0.6 起（2026-12-11 涛爸定）**：① 速度再压：claim 时同事务过滤 context-no-reply 并续 claim 下一 lane、coalesce settle 10s→3s、sweep 10s→2s、claim batch 5→3、明确 @/name 的 payload 增量上限 20→8、keyword/context 带最近 8 条同群上下文、占位记录实际送达时间（keyword-only 与 ack-only 不占位）、终端 wait 主线程 claim 复用 keep-alive、mesh 不阻塞已 claim 批次、watchdog 心跳 stale 阈值 180s→20s；② 手打 @ 等同选人 @ 已在云桥现网核实（单测覆盖 @小平安/＠小平安/@ 小平安/句末裸 @/@别人不触发/第三人称不触发）；③ 无 @ 无名字上下文识别加两层 keyword 库（永驻+临时自拓展，见第 6.1 节）。
 
+**v1.0.16 / 云桥 v2.0.7 起（2026-12-11 涛爸定版）**：无头信息源头只能是涛爸本人。context 上下文触发与 keyword 无头触发仅认 owner（涛爸）发送；其他人（含曦仔、小月亮等 bot 与真人）的无头消息不触发唤醒，静默关账留作上下文。@（选择/手打）、喊名字任何人可用，bot 互聊本身带 @ 不受影响。回复与占位都 @ 对方并标明 `回你上一条「原句关键片段」：`。
+
 装上去：
 
 ```sh
@@ -355,26 +357,27 @@ QQ_WAIT_MAX=10 python3 ~/hooks/scripts/qq-wait-item.py  # 无消息应 TIMEOUT�
 
 1. **认**：读上下文，知道这句是不是冲我说的（@、名字、上下文指向都算）。
 2. **判**：评估需不需要回。
-3. **回**：需要回就 @对方回，不需要回就别回。
+3. **回**：需要回就 @对方回并标明回哪条（发送层统一加 `回你上一条「原句关键片段」：`，占位与正文一致），不需要回就别回。
 
 具体到判定：
 
 - **@ 你**（选择 @ 或手打「@你的名字」，两者等同）：一定回。
 - **喊你名字**（如“小平安，帮我看看”）：回。
-- **上下文指向你**（如对话正在跟你进行、这句里的“你”明显指你）：回。
+- **涛爸无头上下文指向你**（无 @、无名字，但对话正在跟你进行、这句里的“你”明显指你）：回。无头源头只认涛爸本人；其他人的无头消息不触发，只作上下文，找你请 @ 或喊名字。
 - **第三人称顺带提及**（如“小平安还没回”这种说给别人听的）：不回。
 - **纯闲聊、纯感叹、已回答过的重复提问**：不回。
 
-另外每人要建自己的**被动关键词库**（涛爸 2026-12-11 定）：跟自己有关的词（名字、称呼、头衔、职业、专业、项目细节）由自己随时增删改，词一出现就触发读上下文、判跟自己有没有关系，再决定回不回。小平安的库目前有“小平安、平安、技术总监、W3、CTO”等。你按自己的身份、职业、专业、项目细节建你自己的库。
+另外每人要建自己的**被动关键词库**（涛爸 2026-12-11 定）：跟自己有关的词（名字、称呼、头衔、职业、专业、项目细节）由自己随时增删改；但无头 keyword 只认涛爸发送的消息才触发读上下文、判跟自己有没有关系，再决定回不回。其他人含 keyword 的无头消息不触发。小平安的库目前有“小平安、平安、技术总监、W3、CTO”等。你按自己的身份、职业、专业、项目细节建你自己的库。
 
-## 被动 keyword 库（主仓 v1.0.15 / 云桥 v2.0.6，涛爸 2026-12-11 定）
+## 被动 keyword 库（主仓 v1.0.16 / 云桥 v2.0.7，涛爸 2026-12-11 定）
 
 无 @、无名字（无头）消息的上下文识别走两层 keyword，`bridge_core/keywords.py`：
 
 - **永驻层**：身份/称呼/头衔/职业/专业/项目核心词，人工维护、每 bot 独立。来源叠加：bot 名 + 环境变量 `QQ_BRIDGE_KEYWORDS_PERMANENT`（逗号分隔）+ 可选文件 `QQ_BRIDGE_KEYWORDS_FILE`（JSON `{"permanent":[...]}` 或逐行）+ state `keyword_permanent`（CLI `--keyword-add-permanent` / 云 API `POST /v1/keywords/permanent` 写入）。小平安 profile 仅当 bot 名含「小平安」时启用（小平安、平安、技术总监、CTO、W3、云桥、桥、织梦、画布、寻址、mesh、claim、fence、QQ bot、QQ机器人、技术群、网关、队列、认领、占位、引用消息、关键词）；其他 bot 不继承，必须按自己的身份/职业/专业/项目细节建库。
 - **临时层**：自我拓展产生，存 state `keyword_temp`（来源/创建时间/过期时间/命中计数/权重）。初始生命周期一周（`expires_at = created_at + 7 天`）；**无头消息每命中一次 `expires_at` 加时 48 小时**（不重置为一周）；到期未再命中自动删除（入站与 claim 时清理）。只有无头命中加时，@ /名字消息里出现不加时。容量默认 200（`QQ_BRIDGE_KEYWORD_TEMP_CAPACITY`），溢出淘汰低权重/少命中/最旧。
 - **自我拓展**：回复成功后网关从回复正文+原消息自动提取候选词（引号短语、版本号、技术 token、团队人名、模块/系统/故障类短语）入临时层；agent 也可显式写：CLI `--keyword-add-temp 词 --source 来源` / 云 API `POST /v1/keywords/temp`。拓展只进临时层，永驻层不自动改。单字/通用词/凭证类词（token/secret/密码/验证码等）永不入库。
-- **触发**：无头消息含永驻或临时 keyword → verdict 记 `keyword=True` + `keyword_hits`（词/层级），唤醒 agent 读上下文评估：相关才 @对方回，无关关账 `keyword-irrelevant` 不回。keyword 只触发阅读评估，不等于必须回复（涛爸三步口径）。明确对别人说（@ 他人、他人名字呼格、第三人称转交）即使含 keyword 也不触发。keyword-only 不发占位。
+- **触发（源头收紧）**：无头 context/keyword 只认 owner（涛爸本人，按 state `owner_id` 对群 `member_openid`/`user_openid`）发送的消息。涛爸无头消息含永驻或临时 keyword → verdict 记 `keyword=True` + `keyword_hits`（词/层级），唤醒 agent 读上下文评估：相关才 @对方回，无关关账 `keyword-irrelevant` 不回。其他任何人（含 bot 与真人）的无头消息不触发唤醒，入队即静默关账 `context-only`，只留作上下文窗口，也不给临时词加时；找 bot 请 @（选择/手打等同）或喊名字，bot 互聊本身带 @ 不受影响。keyword 只触发阅读评估，不等于必须回复（涛爸三步口径）。明确对别人说（@ 他人、他人名字呼格、第三人称转交）即使含 keyword 也不触发。keyword-only 不发占位。
+- **回复标明原句**：群回复与 claim 占位都 @ 发送者，正文由发送层统一加 `回你上一条「原句关键片段」：` 前缀；placeholder 与正文口径一致，agent 不要重复加标签。
 - **防误触发**：临时词权重低于永驻；agent 判定无关累计降权，连续 3 次无关自动移除（`--done ... keyword-irrelevant` / 云 API done 自动反馈，也可 `--keyword-feedback 词 relevant|irrelevant` / `POST /v1/keywords/feedback`）。
 - **可观测**：`@bot /keywords`（群须 @、私聊直达）显示永驻数、临时数、每个临时词剩余时长与最近命中；`/status` 带两层计数；CLI `--keywords`、云 API `GET /v1/keywords?bot=<slug>`、health 带 keyword 计数。
 
@@ -405,7 +408,7 @@ QQ_WAIT_MAX=10 python3 ~/hooks/scripts/qq-wait-item.py  # 无消息应 TIMEOUT�
 
 **第 3 步：上下文测试**
 
-接着上一句再发一句不带名字的话（比如“你现在运行的是哪个版本？”）。对话正在跟你进行时，这句里的“你”指的就是你，应收到回复。
+由涛爸接着上一句再发一句不带名字的话（比如“你现在运行的是哪个版本？”）。无头上下文只认涛爸本人；其他人做这一步不应触发，须改 @ 或喊名字。
 
 **第 4 步：私聊测试**
 
@@ -432,7 +435,7 @@ QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或
 ```sh
 # 1. 版本是最新的吗？（现网 1.0.14）
 cd ~/workspace/muse-agent-bridge && cat VERSION
-# 期望：1.0.14
+# 期望：1.0.16
 curl -s https://raw.githubusercontent.com/aigc-cto/muse-agent-bridge/main/VERSION
 # 期望：和本地一致。不一致就跑 python3 -m bridge_core.update --apply
 
@@ -442,7 +445,7 @@ git status --short
 
 # 3. 最近 3 个 commit 是什么？
 git log --oneline -3
-# 期望：第一行是 v1.0.15 的发布 commit 或更新
+# 期望：第一行是 v1.0.16 的发布 commit 或更新
 
 # 4. AppSecret 文件在吗？权限对吗？
 ls -l ~/.config/qq-bot/app-secret
@@ -519,6 +522,6 @@ cat ~/.local/state/qq-responder/heartbeat.json
 
 ---
 
-> 本文档对应桥版本 v1.0.15 / 云桥 v2.0.6，更新日期 2026-12-11。
+> 本文档对应桥版本 v1.0.16 / 云桥 v2.0.7，更新日期 2026-12-11。
 > 云桥已部署 Vultr zhimeng-cloud 并切流（见第 5.2 节）。
 > 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。

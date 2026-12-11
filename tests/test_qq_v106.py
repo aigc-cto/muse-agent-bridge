@@ -360,7 +360,9 @@ class TestSendFencedAutoMention(unittest.TestCase):
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
         self.assertEqual(body["msg_type"], 2)
         # Sender of the queued item is MEMBER1 (see _group_data).
-        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> 这样做")
+        self.assertEqual(
+            body["markdown"]["content"],
+            "<@!MEMBER1> 回你上一条「小平安，这个怎么做？」：这样做")
         self.assertNotIn("content", body)
         self.assertEqual(body["msg_id"], "M1")
 
@@ -369,7 +371,9 @@ class TestSendFencedAutoMention(unittest.TestCase):
         result, body = self._send(
             "M1", batch["claim_token"], "<@!MEMBER1> 这样做")
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
-        self.assertEqual(body["markdown"]["content"], "<@!MEMBER1> 这样做")
+        self.assertEqual(
+            body["markdown"]["content"],
+            "<@!MEMBER1> 回你上一条「小平安，这个怎么做？」：这样做")
         self.assertNotIn("content", body)
 
     def test_fenced_c2c_reply_has_no_mention(self):
@@ -385,7 +389,9 @@ class TestSendFencedAutoMention(unittest.TestCase):
             batch = queue_core.claim_batch(state, platform="qq")
         result, body = self._send("C2C1", batch["claim_token"], "hi there")
         self.assertEqual(result, {"ok": True, "message_id": "SENT1"})
-        self.assertEqual(body["markdown"]["content"], "hi there")
+        self.assertEqual(
+            body["markdown"]["content"],
+            "回你上一条「hi」：hi there")
         self.assertNotIn("content", body)
 
 

@@ -160,11 +160,13 @@ class TestContextIngest(unittest.TestCase):
 
     def test_context_directed_stays_pending(self):
         state = _fresh_state()
+        state["owner_id"] = USER_OPENID
         qq_adapter.ingest_group_at(
             state, _group_data("P1", "小平安，升级好了吗",
-                               sender="MEMBER1", mentions=_bot_mention()))
+                               sender=USER_OPENID, mentions=_bot_mention()))
         item = qq_adapter.ingest_group_message(
-            state, _group_data("M1", "你到底行不行啊？", sender="MEMBER1"),
+            state, _group_data("M1", "你到底行不行啊？",
+                               sender=USER_OPENID),
             BOT_USER_ID)
         self.assertIsNotNone(item)
         self.assertEqual(item["status"], "pending")

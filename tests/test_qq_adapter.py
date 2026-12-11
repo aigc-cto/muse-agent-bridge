@@ -597,7 +597,9 @@ class TestImageSend(unittest.TestCase):
         send_body = calls[1][1]
         self.assertEqual(send_body["msg_type"], 7)
         self.assertEqual(send_body["media"], {"file_info": "FILEINFO123"})
-        self.assertEqual(send_body["content"], "caption")
+        self.assertEqual(
+            send_body["content"],
+            "<@!MEMBER1> 回你上一条「hello @bot」：caption")
         self.assertEqual(send_body["msg_id"], "MSG1")
 
 

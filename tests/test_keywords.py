@@ -18,6 +18,7 @@ from bridge_core import inbound as inbound_mod
 from bridge_core import keywords as keywords_mod
 from bridge_core import qq as qq_adapter
 from bridge_core import queue as queue_core
+from bridge_core.store import JsonStateStore
 
 GROUP = "GROUP_TEST"
 OWNER = "OWNER_TEST"
@@ -134,7 +135,8 @@ class TestTempLifecycle(KeywordCase):
             state, ["星尘计划", "旧词项目"], source="project", now=now,
             bot_names=("小平安",))
         item = qq_adapter.ingest_group_message(
-            state, _data("M1", "星尘计划推进到哪了"), "BOT_ID",
+            state, _data("M1", "星尘计划推进到哪了", sender=OWNER),
+            "BOT_ID",
             now=now + DAY)
         self.assertEqual(item["status"], "pending")
         self.assertTrue(item["mentioned"]["keyword"])
@@ -201,7 +203,9 @@ class TestKeywordAddressing(KeywordCase):
     def test_permanent_headless_triggers_evaluation(self):
         state = self.state()
         item = qq_adapter.ingest_group_message(
-            state, _data("M1", "云桥又慢了，看看哪段卡住"), "BOT_ID",
+            state,
+            _data("M1", "云桥又慢了，看看哪段卡住", sender=OWNER),
+            "BOT_ID",
             now=1000.0)
         self.assertEqual(item["status"], "pending")
         self.assertTrue(item["mentioned"]["keyword"])
@@ -218,11 +222,11 @@ class TestKeywordAddressing(KeywordCase):
     def test_other_addressee_and_third_person_do_not_trigger(self):
         state = self.state()
         cases = [
-            _data("M1", "@小月亮 云桥你看看"),
-            _data("M2", "小月亮，云桥你看看"),
-            _data("M3", "小平安还没回，云桥先放着"),
-            _data("M4", "云桥的事你问问他"),
-            _data("M5", "<@MEMBER9> 云桥你看看",
+            _data("M1", "@小月亮 云桥你看看", sender=OWNER),
+            _data("M2", "小月亮，云桥你看看", sender=OWNER),
+            _data("M3", "小平安还没回，云桥先放着", sender=OWNER),
+            _data("M4", "云桥的事你问问他", sender=OWNER),
+            _data("M5", "<@MEMBER9> 云桥你看看", sender=OWNER,
                   mentions=[{"id": "MEMBER9", "is_you": False}]),
         ]
         for data in cases:
@@ -254,6 +258,152 @@ class TestKeywordAddressing(KeywordCase):
                         text="<@BOT> 云桥为什么慢？")
         self.assertIsNotNone(qq_adapter.claim_placeholder_target(
             {"items": [ask_item]}))
+
+
+class TestHeadlessOwnerOnly(KeywordCase):
+    """涛爸 2026-12-11 定版：无头源头只能是涛爸本人。"""
+
+    def _seed_bot_call(self, state):
+        qq_adapter.ingest_group_at(
+            state,
+            _data("P1", "小平安，升级好了吗", sender=OWNER,
+                  mentions=[{"id": "BOT_MEMBER", "is_you": True}]),
+            now=999.0)
+
+    def test_owner_headless_keyword_and_context_trigger(self):
+        state = self.state()
+        keyword_item = qq_adapter.ingest_group_message(
+            state, _data("M1", "云桥又慢了", sender=OWNER),
+            "BOT_ID", now=1000.0)
+        self.assertEqual(keyword_item["status"], "pending")
+        self.assertTrue(keyword_item["mentioned"]["keyword"])
+        self.assertTrue(keyword_item["mentioned"]["addressed"])
+
+        state = self.state()
+        self._seed_bot_call(state)
+        context_item = qq_adapter.ingest_group_message(
+            state, _data("M2", "你到底行不行啊？", sender=OWNER),
+            "BOT_ID", now=1000.0)
+        self.assertEqual(context_item["status"], "pending")
+        self.assertTrue(context_item["mentioned"]["context"])
+        self.assertTrue(context_item["mentioned"]["addressed"])
+
+    def test_other_headless_keyword_and_context_silent(self):
+        state = self.state()
+        now = 1_000_000.0
+        keywords_mod.add_temp_keywords(
+            state, ["星尘计划"], source="project", now=now,
+            bot_names=("小平安",))
+        expires = state["keyword_temp"][0]["expires_at"]
+        keyword_item = qq_adapter.ingest_group_message(
+            state, _data("M1", "星尘计划推进到哪了", sender=OTHER),
+            "BOT_ID", now=now + DAY)
+        self.assertEqual(keyword_item["status"], "done")
+        self.assertEqual(keyword_item["done_reason"], "context-only")
+        self.assertFalse(keyword_item["mentioned"]["keyword"])
+        self.assertFalse(keyword_item["mentioned"]["addressed"])
+        # A non-owner headless hit is not accepted, so it does not
+        # extend the temporary word's life.
+        self.assertEqual(state["keyword_temp"][0]["expires_at"], expires)
+        self.assertEqual(state["keyword_temp"][0]["hits"], 0)
+
+        state = self.state()
+        self._seed_bot_call(state)
+        context_item = qq_adapter.ingest_group_message(
+            state, _data("M2", "你到底行不行啊？", sender=OTHER),
+            "BOT_ID", now=1000.0)
+        self.assertEqual(context_item["status"], "done")
+        self.assertEqual(context_item["done_reason"], "context-only")
+        self.assertFalse(context_item["mentioned"]["context"])
+        self.assertFalse(context_item["mentioned"]["addressed"])
+
+    def test_other_at_and_name_still_trigger(self):
+        state = self.state()
+        cases = [
+            _data("M1", "云桥看看", sender=OTHER,
+                  mentions=[{"id": "BOT_MEMBER", "is_you": True}]),
+            _data("M2", "@小平安 云桥看看", sender=OTHER),
+            _data("M3", "小平安，云桥看看", sender=OTHER),
+        ]
+        for data in cases:
+            item = qq_adapter.ingest_group_message(
+                state, data, "BOT_ID", now=1000.0)
+            self.assertEqual(item["status"], "pending", data)
+            self.assertTrue(item["mentioned"]["addressed"], data)
+            self.assertFalse(item["mentioned"]["keyword"], data)
+
+
+class TestReplyReferenceLabel(KeywordCase):
+    """Replies @ the sender and identify the original message."""
+
+    def test_placeholder_and_body_use_same_label(self):
+        item = {
+            "external_id": "M1", "chat_type": "group",
+            "chat_id": GROUP, "sender_id": OTHER,
+            "text": "<@BOT_MEMBER> 云桥为什么慢？",
+            "mentioned": {"at": True, "name": False,
+                          "context": False, "keyword": False,
+                          "addressed": True},
+        }
+        target = qq_adapter.claim_placeholder_target({"items": [item]})
+        self.assertEqual(target["sender_id"], OTHER)
+        self.assertEqual(
+            target["text"],
+            "回你上一条「云桥为什么慢？」：收到，正在处理…")
+
+        class FakeThread:
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+            def start(self):
+                self.target()
+        with mock.patch.object(qq_adapter.threading, "Thread",
+                               FakeThread), \
+                mock.patch.object(
+                    qq_adapter, "send_placeholder",
+                    return_value={"ok": True,
+                                  "message_id": "PH1"}) as send_ph:
+            qq_adapter.spawn_claim_placeholder(
+                target, "1906664369", "x")
+        self.assertEqual(send_ph.call_args.kwargs["mentions"], [OTHER])
+        self.assertEqual(
+            send_ph.call_args[0][2],
+            "回你上一条「云桥为什么慢？」：收到，正在处理…")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonStateStore(str(Path(tmp) / "state.json"))
+            with store.transaction() as state:
+                qq_adapter._ensure_adapter_state(state)
+                state["owner_id"] = OWNER
+                qq_adapter.ingest_group_at(
+                    state,
+                    _data("M2", "云桥为什么慢？", sender=OTHER))
+                batch = queue_core.claim_batch(state, platform="qq")
+            with mock.patch.object(
+                    qq_adapter, "api_post",
+                    return_value={"id": "MID1"}) as post,                     mock.patch.object(
+                        qq_adapter, "get_access_token",
+                        return_value=("tok", 7200)):
+                result = qq_adapter.send_fenced(
+                    store, "M2", batch["claim_token"], "正在查",
+                    app_id="1906664369", secret="x",
+                    limiter=qq_adapter.RateLimiter(
+                        str(Path(tmp) / "rate.json")))
+            self.assertEqual(result, {"ok": True, "message_id": "MID1"})
+            body = post.call_args[0][2]
+            self.assertEqual(
+                body["markdown"]["content"],
+                f"<@!{OTHER}> 回你上一条「云桥为什么慢？」：正在查")
+            saved = queue_core.find_item(store.load(), "qq", "M2")
+            self.assertEqual(
+                saved["reply_text"],
+                "回你上一条「云桥为什么慢？」：正在查")
+
+    def test_existing_label_not_duplicated(self):
+        item = {"text": "云桥为什么慢？"}
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(
+                item, "回你上一条「云桥为什么慢？」：正在查"),
+            "回你上一条「云桥为什么慢？」：正在查")
 
 
 class TestKeywordCommands(KeywordCase):

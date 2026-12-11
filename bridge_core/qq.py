@@ -383,6 +383,47 @@ def _already_mentions(text: str, openid: str) -> bool:
     return f"<@!{oid}>" in text or f"<@{oid}>" in text
 
 
+def _reply_reference_snippet(item: dict | None) -> str:
+    """Short, readable key fragment of the message being replied to.
+
+    The send layer prefixes every fenced reply (and its claim-time
+    placeholder) with ``回你上一条「…」：`` so a reply can never be
+    mistaken for an answer to a different message （涛爸 2026-12-11:
+    「你这个回复时回我哪一个？」).  Structured @ markers and a
+    leading hand-typed @ of this bot are addressing evidence, not
+    content, so they are stripped from the fragment.
+    """
+    text = str((item or {}).get("text") or "")
+    text = re.sub(r"<@[^>]+>", " ", text)
+    for name in bot_names():
+        if name:
+            text = re.sub(
+                r"^\s*[@＠]\s*" + re.escape(str(name))
+                + r"[\s，：:、]*", "", text, count=1)
+    text = " ".join(text.split())
+    text = text.replace("`", "'").replace("「", "『").replace("」", "』")
+    if not text:
+        return "图片消息" if (item or {}).get("images") else "这条消息"
+    if len(text) > 36:
+        text = text[:36].rstrip() + "…"
+    return text
+
+
+def _labelled_reply_text(item: dict | None, text: str) -> str:
+    """Prefix ``text`` with the original-message label, once only."""
+    body = str(text or "")
+    if re.match(r"^\s*(?:<@[^>]+>\s*)*回你(上一条|这条)|"
+                r"^\s*(?:<@[^>]+>\s*)*回「", body):
+        return body
+    label = f"回你上一条「{_reply_reference_snippet(item)}」："
+    mention_prefix = re.match(r"^(\s*(?:<@[^>]+>\s*)+)(.*)$",
+                              body, re.S)
+    if mention_prefix:
+        return (f"{mention_prefix.group(1)}{label}"
+                f"{mention_prefix.group(2)}")
+    return f"{label}{body}" if body else label.rstrip("：")
+
+
 def send_group_message(access_token: str, group_openid: str, content: str,
                        msg_id: str | None = None, msg_seq: int = 1,
                        mentions=None, msg_type: int | None = None) -> dict:
@@ -1757,6 +1798,13 @@ def _group_message_addressed(data: dict, bot_id: str | None,
     permanent or temporary keyword from this bot's library
     (``bridge_core/keywords.py``).  A keyword hit only triggers
     context evaluation by the agent — it does not force a reply.
+    Headless context/keyword addressing is owner-only （涛爸
+    2026-12-11 定版：无头信息源头只能是涛爸本人）: the sender must
+    be ``state["owner_id"]`` (group ``member_openid`` or C2C
+    ``user_openid``, the existing owner identity).  Anyone else's
+    headless message is context-only; @ (selected/hand-typed) and
+    name addressing stay open to everyone, so bot-to-bot chat —
+    which always carries an @ — is unaffected.
     ``addressed`` = at or name or context or keyword.  Matching is
     pure here; the caller records the hit (and the temporary
     word's +48h extension) only for an accepted headless item.
@@ -1766,7 +1814,15 @@ def _group_message_addressed(data: dict, bot_id: str | None,
     name = name_addresses_bot(content)
     context = False
     keyword_hits: list = []
-    if not at and not name:
+    author = data.get("author") if isinstance(
+        data.get("author"), dict) else {}
+    owner_id = str((state or {}).get("owner_id") or "")
+    sender_ids = {
+        str(author.get(key) or "")
+        for key in ("member_openid", "user_openid")
+    }
+    owner_headless = bool(owner_id) and owner_id in sender_ids
+    if not at and not name and owner_headless:
         context = context_addresses_bot(content, recent or [])
         clean = re.sub(r"<@[^>]+>", "", content)
         # Headless means no @ and no bot name anywhere: a
@@ -2201,6 +2257,11 @@ def _payload_item(state: dict, item: dict, expired_ids: set,
     mentioned = view["mentioned"] if isinstance(
         view["mentioned"], dict) else {}
     view["keyword_hits"] = mentioned.get("keyword_hits") or []
+    view["reply_instruction"] = (
+        "when replying, @ the sender and identify which message "
+        "you are answering; the bridge send layer automatically "
+        "prefixes 回你上一条「original key fragment」： and @s the "
+        "sender, so do not add a second label")
     if mentioned.get("keyword") and not mentioned.get("at") \
             and not mentioned.get("name"):
         view["addressing_instruction"] = (
@@ -3167,6 +3228,7 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
         return {"ok": False, "stage": "input"}
     limiter = limiter or RateLimiter()
     sender_id = None
+    labelled_text = text
     with store.transaction() as state:
         _ensure_adapter_state(state)
         item = queue_core.find_item(state, PLATFORM, external_id)
@@ -3184,7 +3246,8 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             return {"ok": False, "stage": "rate_limited"}
         if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
             return {"ok": False, "stage": "stale"}
-        item["reply_text"] = text
+        labelled_text = _labelled_reply_text(item, text)
+        item["reply_text"] = labelled_text
         # Who asked, for the auto-@ below: the sender's group
         # member_openid (group items only; C2C has nobody to @).
         sender_id = item.get("sender_id")
@@ -3197,15 +3260,18 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             # reply text already @'s them (never double-@).
             mentions = (
                 [sender_id] if sender_id
-                and not _already_mentions(text, sender_id) else None
+                and not _already_mentions(labelled_text, sender_id)
+                else None
             )
             result = send_group_message(
-                access_token, chat_id, text, msg_id=external_id, msg_seq=1,
+                access_token, chat_id, labelled_text,
+                msg_id=external_id, msg_seq=1,
                 mentions=mentions,
             )
         else:
             result = send_c2c_message(
-                access_token, chat_id, text, msg_id=external_id, msg_seq=1
+                access_token, chat_id, labelled_text,
+                msg_id=external_id, msg_seq=1
             )
     except QQError as exc:
         print(f"[qq] send failed (unknown outcome): {exc}", file=sys.stderr)
@@ -3224,7 +3290,7 @@ def send_fenced(store: JsonStateStore, external_id: str, claim_token: str,
             _learn_from_reply_in_state(
                 state,
                 queue_core.find_item(state, PLATFORM, external_id),
-                text)
+                labelled_text)
     except Exception:
         pass  # learning never turns a delivered reply unknown
     return {"ok": True, "message_id": message_id}
@@ -3249,6 +3315,8 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
     if os.path.getsize(image_path) > MAX_IMAGE_BYTES:
         return {"ok": False, "stage": "input"}
     limiter = limiter or RateLimiter()
+    sender_id = None
+    labelled_caption = caption
     with store.transaction() as state:
         _ensure_adapter_state(state)
         item = queue_core.find_item(state, PLATFORM, external_id)
@@ -3264,6 +3332,8 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
             return {"ok": False, "stage": "rate_limited"}
         if not queue_core.mark_sending(state, PLATFORM, external_id, claim_token):
             return {"ok": False, "stage": "stale"}
+        sender_id = item.get("sender_id")
+        labelled_caption = _labelled_reply_text(item, caption or "")
     # Fence is in. Upload + send are outside the transaction (network).
     try:
         access_token = cached_access_token(app_id, secret)
@@ -3271,13 +3341,19 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
             access_token, chat_id, scope == "group", image_path,
         )
         if scope == "group":
+            if sender_id and not _already_mentions(
+                    labelled_caption, sender_id):
+                labelled_caption = (
+                    f"{mention(str(sender_id))} {labelled_caption}")
             result = send_group_image(
-                access_token, chat_id, file_info, content=caption or None,
+                access_token, chat_id, file_info,
+                content=labelled_caption or None,
                 msg_id=external_id, msg_seq=1,
             )
         else:
             result = send_c2c_image(
-                access_token, chat_id, file_info, content=caption or None,
+                access_token, chat_id, file_info,
+                content=labelled_caption or None,
                 msg_id=external_id, msg_seq=1,
             )
     except QQError as exc:
@@ -3299,7 +3375,7 @@ def send_image_fenced(store: JsonStateStore, external_id: str,
 
 def send_placeholder(chat_type: str, chat_id: str, text: str,
                      app_id: str, secret: str,
-                     limiter=None) -> dict:
+                     limiter=None, mentions=None) -> dict:
     """Send a short placeholder proactively, without touching the
     queue. Best effort: failure returns {"ok": False} and the full
     reply still comes via reply_cycle. Never claims."""
@@ -3312,7 +3388,8 @@ def send_placeholder(chat_type: str, chat_id: str, text: str,
     try:
         access_token = cached_access_token(app_id, secret)
         if scope == "group":
-            result = send_group_message(access_token, chat_id, text)
+            result = send_group_message(
+                access_token, chat_id, text, mentions=mentions)
         else:
             result = send_c2c_message(access_token, chat_id, text)
     except QQError as exc:
@@ -3384,7 +3461,8 @@ def claim_placeholder_target(batch: dict, state: dict | None = None):
             "chat_type": "group" if item.get("chat_type") == "group"
             else "c2c",
             "chat_id": str(item.get("chat_id") or ""),
-            "text": PLACEHOLDER_TEXT,
+            "sender_id": str(item.get("sender_id") or ""),
+            "text": _labelled_reply_text(item, PLACEHOLDER_TEXT),
             "claimed_at": item.get("claimed_at"),
             "marked_at": now,
         }
@@ -3402,11 +3480,13 @@ def spawn_claim_placeholder(target, app_id: str, secret: str,
     """
     if not target:
         return
+    sender_id = ""
     if isinstance(target, dict):
         chat_type = target.get("chat_type") or "group"
         chat_id = target.get("chat_id") or ""
         text = target.get("text") or PLACEHOLDER_TEXT
         external_id = target.get("external_id") or ""
+        sender_id = str(target.get("sender_id") or "")
     else:
         chat_type, chat_id, text = target
         external_id = ""
@@ -3418,7 +3498,9 @@ def spawn_claim_placeholder(target, app_id: str, secret: str,
         try:
             result = send_placeholder(
                 chat_type, chat_id, text, app_id, secret,
-                limiter=limiter)
+                limiter=limiter,
+                mentions=([sender_id] if chat_type == "group"
+                           and sender_id else None))
         except Exception as exc:  # never block the real reply
             print(f"[qq] claim placeholder failed: {exc!r}",
                   file=sys.stderr)
