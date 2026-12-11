@@ -1068,6 +1068,32 @@ _NAME_TASK_VERBS = (
 )
 
 
+def hand_typed_at_bot(content: str, names=None) -> bool:
+    """True when the content hand-types an @ of the bot (``@小平安``).
+
+    涛爸 2026-12-11 定：手打 @ 和选择 @ 等同. Selecting a member in
+    the QQ client produces a structured mention (mentions array /
+    <@id> marker, see :func:`_mentions_bot`); typing ``@`` plus the
+    bot's name by hand produces plain text only, which the name
+    heuristic below recognised only when a vocative / question /
+    task cue happened to follow the name — 「@小平安 这个先放着」
+    (statement after the name) and a bare 「@小平安」 were missed.
+    A hand-typed @ is an explicit address exactly like a selected
+    @, so it counts unconditionally, whatever follows the name.
+    Full-width ``＠`` and a space between ``@`` and the name
+    (``@ 小平安``) count too. Structured <@id> markers are stripped
+    first so they are never mistaken for hand-typed text.
+    """
+    text = re.sub(r"<@[^>]+>", "", content or "")
+    if "@" not in text and "＠" not in text:
+        return False
+    candidates = [n for n in (names if names is not None else bot_names()) if n]
+    for name in sorted(candidates, key=len, reverse=True):
+        if re.search(r"[@＠]\s*" + re.escape(name), text):
+            return True
+    return False
+
+
 def name_addresses_bot(content: str, names=None) -> bool:
     """True when the content names the bot AND the surrounding
     context points at the bot (question / task / direct address).
@@ -1080,6 +1106,10 @@ def name_addresses_bot(content: str, names=None) -> bool:
     a vocative separator (natural-human 「曦仔 升级好了吗」);
     calling the name twice in a row （「曦仔 曦仔…」) counts as
     addressing the bot."""
+    # Hand-typed @ （手打 @ 和选择 @ 等同，涛爸 2026-12-11): an
+    # explicit address, no following cue needed.
+    if hand_typed_at_bot(content, names=names):
+        return True
     text = re.sub(r"<@[^>]+>", "", content or "").strip()
     if not text:
         return False
@@ -1282,7 +1312,11 @@ def _group_message_addressed(data: dict, bot_id: str | None,
     only for the context verdict); None means "no context known"
     and the context verdict is False.
     """
-    at = _mentions_bot(data, bot_id)
+    # at = selected @ (structured mention) OR hand-typed @
+    # (「@小平安」 plain text) — the two are equivalent
+    # （涛爸 2026-12-11：手打 @ 和选择 @ 等同）.
+    at = _mentions_bot(data, bot_id) or hand_typed_at_bot(
+        data.get("content") or "")
     name = name_addresses_bot(data.get("content") or "")
     context = False
     if not at and not name:
