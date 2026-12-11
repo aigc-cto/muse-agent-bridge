@@ -207,7 +207,7 @@ def renew_lease(batch):
             [sys.executable, CLOUD_CLIENT, "renew"],
             input=json.dumps({"external_ids": ids,
                               "claim_token": token}),
-            capture_output=True, text=True, env=env, timeout=20)
+            capture_output=True, text=True, env=env, timeout=10)
         result = json.loads((proc.stdout or "").strip() or "{}")
         if not result.get("ok"):
             log("lease renew not ok: %s" % (result,))
@@ -312,10 +312,12 @@ def _renew_thread(path, batch, deadline):
     """Renew one inflight batch lease until ack/deadline; renew-0
     (server terminal) auto-acks by deleting the inbox file."""
     while os.path.exists(path) and time.time() < deadline:
-        time.sleep(RENEW_INTERVAL)
-        if not os.path.exists(path):
-            return
-        if renew_lease(batch) is False:
+        # Renew fast-retry (2026-12-11): transient stalls killed
+        # the 20s renew subprocess and 30s retry spacing let the
+        # 120s lease lapse -> recycle -> duplicate re-claim.
+        # Errors retry in 5s; success keeps the 30s cadence.
+        result = renew_lease(batch)
+        if result is False:
             try:
                 os.unlink(path)
             except OSError:
@@ -323,6 +325,7 @@ def _renew_thread(path, batch, deadline):
             log("batch %s auto-acked (renew 0)"
                 % os.path.basename(path))
             return
+        time.sleep(RENEW_INTERVAL if result else 5.0)
 
 
 def main():
