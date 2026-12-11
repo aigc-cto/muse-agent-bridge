@@ -35,6 +35,17 @@ rotates, so fence discipline is unchanged. Ack timeout defaults
 to 900s: only a truly dead turn hits it, the loop then re-arms
 and the lease lapses 120s after the last renewal for recycle.
 
+Self-heal standard (2026-12-11, xiaocongming stall + xiaolingguang
+VM-replacement death, same root): the waiter subprocess gets a
+hard timeout (default 120s) so a half-open connection can never
+hang the loop forever; waiter exit code and stderr tail are
+logged instead of discarded; the heartbeat runs on its own
+thread every 5s (loop-heartbeat.json with pid + last progress),
+independent of the main thread blocking in waiter/ack waits.
+qq-loop-supervisor.py checks that heartbeat every 5s and
+restarts the loop when it is >30s stale, without waiting for an
+agent wake; the poll-hook startup guard ensures the supervisor.
+
 Mesh auto-ack (2026-12-11): bot-to-bot mesh messages ride the
 same long-poll cycle (qq-wait-item merges them into the batch,
 same keep-alive connection). This loop dedupes them by message
@@ -50,9 +61,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
-STATE_DIR = os.path.expanduser("~/.local/state/qq-responder")
+STATE_DIR = os.environ.get(
+    "QQ_RESPONDER_STATE_DIR",
+    os.path.expanduser("~/.local/state/qq-responder"))
 INBOX = os.path.join(STATE_DIR, "inbox")
 LOCK = os.path.join(STATE_DIR, "loop.lock")
 PIDFILE = os.path.join(STATE_DIR, "loop.pid")
@@ -66,6 +80,9 @@ CLOUD_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "qq-cloud-client.py")
 MESH_SEEN = os.path.join(STATE_DIR, "mesh-seen.json")
 BOT = os.environ.get("QQ_CLOUD_BOT", "xiaopingan")
+WAITER_TIMEOUT = float(os.environ.get("QQ_RESPONDER_WAITER_TIMEOUT", "120"))
+HEARTBEAT_FILE = os.path.join(STATE_DIR, "loop-heartbeat.json")
+_PROGRESS = {"state": "starting", "last_progress_at": time.time()}
 
 
 def log(msg):
@@ -76,6 +93,36 @@ def log(msg):
                 msg))
     except OSError:
         pass
+
+
+def mark_progress(state):
+    _PROGRESS["state"] = state
+    _PROGRESS["last_progress_at"] = time.time()
+
+
+def write_loop_heartbeat():
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = HEARTBEAT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "ts": time.time(),
+                       "state": _PROGRESS["state"],
+                       "last_progress_at": _PROGRESS["last_progress_at"]},
+                      fh)
+        os.replace(tmp, HEARTBEAT_FILE)
+    except OSError:
+        pass
+
+
+def _heartbeat_thread():
+    # Independent thread: beats even while the main thread is
+    # blocked in the waiter subprocess or an ack wait, so a stale
+    # heartbeat means the process itself is dead/hung, and the
+    # supervisor (not an agent wake) restarts it.
+    while True:
+        write_loop_heartbeat()
+        touch_heartbeat()
+        time.sleep(5)
 
 
 def touch_heartbeat():
@@ -91,10 +138,29 @@ def touch_heartbeat():
 def run_waiter():
     env = dict(os.environ)
     env.setdefault("QQ_BRIDGE_TERMINAL_MODE", "cloud")
-    env.setdefault("QQ_WAIT_MAX", "3600")
-    proc = subprocess.run(
-        [sys.executable, WAIT_ITEM],
-        capture_output=True, text=True, env=env)
+    # Waiter self-limits just under the hard timeout; the hard
+    # timeout is the kill switch for a waiter hung on a half-open
+    # connection (xiaocongming 05:08-05:21 stall: no timeout, no
+    # log, no heartbeat, never re-armed).
+    env.setdefault("QQ_WAIT_MAX", str(max(1, int(WAITER_TIMEOUT) - 10)))
+    mark_progress("waiting")
+    try:
+        proc = subprocess.run(
+            [sys.executable, WAIT_ITEM],
+            capture_output=True, text=True, env=env,
+            timeout=WAITER_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        tail = (exc.stderr or b"")
+        if isinstance(tail, bytes):
+            tail = tail.decode("utf-8", "replace")
+        log("waiter hard timeout %.0fs killed; stderr tail: %s"
+            % (WAITER_TIMEOUT, tail.strip()[-500:]))
+        mark_progress("waiter-timeout")
+        return ""
+    if proc.returncode != 0 or (proc.stderr or "").strip():
+        log("waiter exit rc=%s stderr tail: %s"
+            % (proc.returncode, (proc.stderr or "").strip()[-500:]))
+    mark_progress("waiter-returned")
     return (proc.stdout or "").strip()
 
 
@@ -192,6 +258,8 @@ def main():
     with open(PIDFILE, "w") as fh:
         fh.write(str(os.getpid()))
     log("loop started pid=%d" % os.getpid())
+    write_loop_heartbeat()
+    threading.Thread(target=_heartbeat_thread, daemon=True).start()
     # Prune stale unacked batch files from previous runs (they are
     # records of batches long recycled/quarantined server-side;
     # keeping them only confuses ack accounting).

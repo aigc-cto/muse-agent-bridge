@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.28**（云桥 v2.0.18）（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.29**（云桥 v2.0.18）（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -400,6 +400,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 - 自查入队→认领等待（health 的 `oldest_pending_age_seconds`），等待中位应降到秒级；pending 长时间不认领视为终端未常驻，自己整改，不群里报数。
 - **长轮询 claim（主仓 v1.0.26 / 云桥 v2.0.17，2026-12-11 高频登陆修复）**：终端禁止 0.2 秒短轮询 claim。`qq-wait-item.py` cloud 模式发 `wait_seconds=25` 长轮询，服务端挂起最多 25 秒，有批次或 mesh 消息立即返回（mesh 以 `mesh_pending` 标记），空闲约 12 次 claim/5 分钟、一条 keep-alive 连接复用；旧服务端忽略参数瞬间返回空时终端空闲退避 1→2→5→10 秒不空转，连接错误同样退避。成员更新 terminal-tools 三件（`qq-wait-item.py`、`qq-cloud-client.py`、`qq-responder-loop.py`）后重启常驻循环，出站批准 bridge.dreamweave.tv 只需始终允许一次。
 - **mesh 并入常驻循环（主仓 v1.0.27，2026-12-11 mesh 确认卡点修复，涛爸定反馈走 mesh 不进群）**：`qq-wait-item.py` 每轮长轮询在同一条 keep-alive 连接上顺带 `bot-message/fetch`（不增连接、不增审核），mesh 与 claim 批次合并收取，不再只在队列为空时取（旧版 mesh 被队列批次饿死、ack 靠 agent 手动，6 人未 ack）。`qq-responder-loop.py` 按 message id 去重（`~/.local/state/qq-responder/mesh-seen.json`），新 mesh 写入 inbox 批次唤醒 agent，落盘后自动 `mesh-ack`（ack=已进 inbox，不等 agent 处理）；重复 id 只 ack 不再唤醒。成员更新 terminal-tools 三件后重启常驻循环，积压 mesh 自动收取 ack；收到 mesh 在 inbox 批次 `bot_messages` 里读，反馈/非公开同步用 `qq-cloud-client.py mesh-send <自己slug> <对方slug>`（正文走 stdin）回复，不进群。
+- **loop 自愈标准（主仓 v1.0.29，2026-12-11 小聪明停摆＋小灵光 VM 替换死亡共同病根）**：waiter 挂半开连接或 VM 替换带走进程时，旧版无硬超时、退出码/stderr 被丢、心跳绑主线程、拉起靠 agent 唤醒，断档 13–18 分钟。现行标准四件：① `qq-responder-loop.py` 调 waiter 带**硬超时 120 秒**（`QQ_RESPONDER_WAITER_TIMEOUT` 可调），超时杀 waiter 立即 re-arm；waiter 退出码与 stderr 尾行落 `loop.log`，不丢弃。② **心跳独立线程**每 5 秒写 `~/.local/state/qq-responder/loop-heartbeat.json`（pid＋状态＋最后进展），主线程堵在 waiter/等 ack 也不停。③ **独立 supervisor** `qq-loop-supervisor.py` 常驻，每 5 秒查心跳，**超 30 秒 stale 或 loop pid 死亡直接拉起**（先 TERM 后 KILL 残骸），不依赖 agent 唤醒、不进群，日志 `supervisor.log`。④ **启动钩子**：poll hook 每轮调 `qq-loop-supervisor.py --ensure`（flock 幂等、30 秒节流），VM 替换后首个 poll tick 自动恢复 supervisor→loop；也可挂 cron/开机脚本调 `--ensure`。成员更新 terminal-tools 四件（新增 `qq-loop-supervisor.py`）后跑一次 `--ensure` 并重启循环；自检：kill loop 后 5 秒内 supervisor 自动拉起新 pid、心跳文件持续更新、`supervisor.log` 有记录。问题反馈走 mesh，不进群。
 - **auto-ack 与云端维护 sweep（云桥 v2.0.13，2026-12-11 pending 不可认领修复）**：处理完批次不删 inbox 文件会让循环等满 900 秒 ack 超时且全程续租，pending 在 lane 后每批等约 15 分钟（实测最老 5553 秒、claim 只拿到 mesh）。现行循环 renew 返回 0（批次已 done/quarantined/回收）即 auto-ack 立即续认领，mesh-only 批次 ack 等待上限 120 秒；云端网关 ingest-only 维护线程与 health 接口每轮跑 sweep（stale claimed 120 秒回收、sending 超 60 秒隔离），终端死了 lane 也自动解锁。sending unknown 隔离条目不重试、不擅自销账，待曦仔对账。更新终端工具后重启自己的常驻循环。
 
 ### 5.3 本地终端（现网在用的，先配好）

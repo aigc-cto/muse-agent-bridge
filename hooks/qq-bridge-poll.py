@@ -128,10 +128,14 @@ def _filter_batch(store, batch_items):
 
 
 def _ensure_responder_loop():
-    """Process guard: the resident loop (qq-responder-loop.py) is
-    the sole claimer. If its flock is free it has died; respawn it
-    detached (throttled to once per 30s). The loop's own flock
-    arbitrates races, so a duplicate spawn exits harmlessly."""
+    """Startup hook (loop self-heal standard 2026-12-11): ensure
+    the independent supervisor (qq-loop-supervisor.py --ensure,
+    flock-idempotent, throttled to once per 30s). The supervisor
+    checks the loop heartbeat every 5s and restarts a dead/hung
+    loop itself (>30s stale) without waiting for an agent wake;
+    after a VM replacement the first poll tick re-ensures it.
+    Falls back to spawning the loop directly if the supervisor
+    script is missing."""
     import fcntl
     import subprocess
     import time as _time
@@ -144,12 +148,15 @@ def _ensure_responder_loop():
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             fh.close()
-            return  # loop alive
-        fcntl.flock(fh, fcntl.LOCK_UN)
+            pass  # loop alive; still ensure supervisor below
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
         fh.close()
     except OSError:
         return
-    marker = os.path.join(state_dir, "loop.spawned")
+    marker = os.path.join(state_dir, "supervisor.spawned")
     try:
         if _time.time() - os.path.getmtime(marker) < 30:
             return
@@ -158,13 +165,21 @@ def _ensure_responder_loop():
     try:
         with open(marker, "w") as fh:
             fh.write(str(_time.time()))
-        loop = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "qq-responder-loop.py")
-        with open(os.path.join(state_dir, "loop.out"), "ab") as out:
+        here = os.path.dirname(os.path.abspath(__file__))
+        supervisor = os.path.join(here, "qq-loop-supervisor.py")
+        if os.path.exists(supervisor):
             subprocess.Popen(
-                [sys.executable, loop], stdout=out, stderr=out,
+                [sys.executable, supervisor, "--ensure"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL, start_new_session=True,
-                env=dict(os.environ, QQ_BRIDGE_TERMINAL_MODE="cloud"))
+                env=dict(os.environ))
+        else:
+            loop = os.path.join(here, "qq-responder-loop.py")
+            with open(os.path.join(state_dir, "loop.out"), "ab") as out:
+                subprocess.Popen(
+                    [sys.executable, loop], stdout=out, stderr=out,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
+                    env=dict(os.environ, QQ_BRIDGE_TERMINAL_MODE="cloud"))
     except OSError:
         pass
 
