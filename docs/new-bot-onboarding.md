@@ -441,7 +441,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 - **临时层**：自我拓展产生，存 state `keyword_temp`（来源/创建时间/过期时间/命中计数/权重）。初始生命周期一周（`expires_at = created_at + 7 天`）；**无头消息每命中一次 `expires_at` 加时 48 小时**（不重置为一周）；到期未再命中自动删除（入站与 claim 时清理）。只有无头命中加时，@ /名字消息里出现不加时。容量默认 200（`QQ_BRIDGE_KEYWORD_TEMP_CAPACITY`），溢出淘汰低权重/少命中/最旧。
 - **自我拓展**：回复成功后网关从回复正文+原消息自动提取候选词（引号短语、版本号、技术 token、团队人名、模块/系统/故障类短语）入临时层；agent 也可显式写：CLI `--keyword-add-temp 词 --source 来源` / 云 API `POST /v1/keywords/temp`。拓展只进临时层，永驻层不自动改。单字/通用词/凭证类词（token/secret/密码/验证码等）永不入库。
 - **触发（源头收紧）**：无头 context/keyword 只认 owner（涛爸本人，按 state `owner_id` 对群 `member_openid`/`user_openid`）发送的消息。涛爸无头消息含永驻或临时 keyword → verdict 记 `keyword=True` + `keyword_hits`（词/层级），唤醒 agent 读上下文评估：相关才 @对方回，无关关账 `keyword-irrelevant` 不回。其他任何人（含 bot 与真人）的无头消息不触发唤醒，入队即静默关账 `context-only`，只留作上下文窗口，也不给临时词加时；找 bot 请 @（选择/手打等同）或喊名字，bot 互聊本身带 @ 不受影响。keyword 只触发阅读评估，不等于必须回复（涛爸三步口径）。明确对别人说（结构化 @ 他人、手打 @ 他人、他人名字呼格、第三人称转交）时，context 与 keyword 一律不触发。
-- **回复标明原句**：群回复 @ 发送者，正文由发送层统一加 `回你上一条「原句关键片段」：` 前缀，agent 不要重复加标签。
+- **回复标明原句**：群回复 @ 发送者，正文由发送层统一加 `回你上一条「原句关键片段」：` 前缀，agent 不要重复加标签；引用带标签的回复时发送层先剥旧标签，标签只出现一次、不嵌套（v1.0.24/云桥 v2.0.15）。
 - **防误触发**：临时词权重低于永驻；agent 判定无关累计降权，连续 3 次无关自动移除（`--done ... keyword-irrelevant` / 云 API done 自动反馈，也可 `--keyword-feedback 词 relevant|irrelevant` / `POST /v1/keywords/feedback`）。
 - **可观测**：`@bot /keywords`（群须 @、私聊直达）显示永驻数、临时数、每个临时词剩余时长与最近命中；`/status` 带两层计数；CLI `--keywords`、云 API `GET /v1/keywords?bot=<slug>`、health 带 keyword 计数。
 

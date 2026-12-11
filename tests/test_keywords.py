@@ -457,6 +457,23 @@ class TestReplyReferenceLabel(KeywordCase):
                 item, "回你上一条「云桥为什么慢？」：正在查"),
             "回你上一条「云桥为什么慢？」：正在查")
 
+    def test_label_not_nested_when_quoting_labelled_reply(self):
+        item = {"text": "@涛哥-空空 回你上一条「早上好」：涛爸早上好，我在。"}
+        out = qq_adapter._labelled_reply_text(item, "我在")
+        self.assertEqual(out.count("回你上一条"), 1)
+        self.assertEqual(out, "回你上一条「涛爸早上好，我在。」：我在")
+
+    def test_label_not_nested_multilayer(self):
+        item = {"text": "回你上一条「回你上一条「早上好」：涛爸早上好」：收到"}
+        out = qq_adapter._labelled_reply_text(item, "好的")
+        self.assertEqual(out.count("回你上一条"), 1)
+
+    def test_nested_labels_in_body_collapsed(self):
+        item = {"text": "早上好"}
+        out = qq_adapter._labelled_reply_text(
+            item, "回你上一条「回你上一条「早上好」：x」：收到")
+        self.assertEqual(out, "回你上一条「早上好」：收到")
+
 
 class TestKeywordCommands(KeywordCase):
     def test_parse_and_status_text_remaining(self):

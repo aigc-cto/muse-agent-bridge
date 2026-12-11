@@ -414,6 +414,45 @@ def _with_mentions(content: str, mentions) -> str:
     return f"{prefix} {body}" if body else prefix
 
 
+def _strip_reply_labels(text: str) -> str:
+    """Strip leading ``回你上一条「…」：`` labels (any depth).
+
+    Quoting an already-labelled reply must not nest labels
+    (涛爸 2026-12-11): the snippet is taken from the message body
+    after its own label(s), so the new label appears exactly once.
+    Balanced 「」 scanning handles a label whose quoted fragment
+    itself contains a label.
+    """
+    rest = str(text or "")
+    while True:
+        stripped = rest.lstrip()
+        stripped = re.sub(r"^(?:<@[^>]+>\s*)+", "", stripped)
+        stripped = re.sub(r"^[@＠]\s*\S+?[\s，：:、]+", "", stripped, count=1) \
+            if re.match(r"^[@＠]\s*\S+?[\s，：:、]+回你(上一条|这条)「", stripped) else stripped
+        m = re.match(r"^(?:回你(?:上一条|这条)|回)「", stripped)
+        if not m:
+            return rest if stripped == rest.lstrip() else stripped
+        depth = 0
+        end = None
+        for i in range(m.end() - 1, len(stripped)):
+            ch = stripped[i]
+            if ch == "「":
+                depth += 1
+            elif ch == "」":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end is None:
+            return stripped
+        tail = stripped[end + 1:]
+        tail = re.sub(r"^\s*[：:]\s*", "", tail, count=1)
+        if tail == stripped[end + 1:] and not tail.startswith(("：", ":")):
+            # No colon after the quote: not a label prefix, keep text.
+            return stripped
+        rest = tail
+
+
 def _reply_reference_snippet(item: dict | None) -> str:
     """Short, readable key fragment of the message being replied to.
 
@@ -430,6 +469,7 @@ def _reply_reference_snippet(item: dict | None) -> str:
             text = re.sub(
                 r"^\s*[@＠]\s*" + re.escape(str(name))
                 + r"[\s，：:、]*", "", text, count=1)
+    text = _strip_reply_labels(text)
     text = " ".join(text.split())
     text = text.replace("`", "'").replace("「", "『").replace("」", "』")
     if not text:
@@ -454,7 +494,14 @@ def _labelled_reply_text(item: dict | None, text: str) -> str:
             r"\1", body)
     if re.match(r"^\s*(?:<@[^>]+>\s*)*回你(上一条|这条)|"
                 r"^\s*(?:<@[^>]+>\s*)*回「", body):
-        return body
+        # Already labelled: collapse any nested labels to exactly one.
+        mention_prefix = re.match(r"^(\s*(?:<@[^>]+>\s*)+)(.*)$",
+                                  body, re.S)
+        prefix = mention_prefix.group(1) if mention_prefix else ""
+        inner = mention_prefix.group(2) if mention_prefix else body
+        inner = _strip_reply_labels(inner)
+        label = f"回你上一条「{_reply_reference_snippet(item)}」："
+        return f"{prefix}{label}{inner}" if inner else f"{prefix}{label}".rstrip("：")
     label = f"回你上一条「{_reply_reference_snippet(item)}」："
     mention_prefix = re.match(r"^(\s*(?:<@[^>]+>\s*)+)(.*)$",
                               body, re.S)
