@@ -66,8 +66,9 @@ class CloudClientHttpsTest(unittest.TestCase):
         self.assertIn("QQ_BRIDGE_CLOUD_URL", wait)
         self.assertIn(
             'os.environ.get("QQ_BRIDGE_TERMINAL_MODE", "cloud")', wait)
-        self.assertIn(
-            'os.environ.get("QQ_BRIDGE_TERMINAL_MODE", "cloud")', poll)
+        # Poll defaults cloud via failover mode file (v1.0.31).
+        self.assertIn('mode = "cloud"', poll)
+        self.assertIn('if mode != "local":', poll)
 
 
 if __name__ == "__main__":

@@ -388,6 +388,24 @@ def expire_passive_window(state, *, platform=None, ttl=PASSIVE_REPLY_TTL, now=No
     return closed
 
 
+def priority_tier(item: dict) -> int:
+    """Claim priority: 0 owner C2C private, 1 @/name addressed,
+    2 keyword/context addressed, 3 other. Missing mentioned
+    (pre-v1.0.6, claimed under old rules) counts as addressed
+    tier 1 so legacy items never starve behind keyword hits."""
+    if item.get("platform") == "qq" \
+            and item.get("chat_type") == "private":
+        return 0
+    mentioned = item.get("mentioned")
+    if not isinstance(mentioned, dict):
+        return 1
+    if mentioned.get("at") or mentioned.get("name"):
+        return 1
+    if mentioned.get("keyword") or mentioned.get("context"):
+        return 2
+    return 3 if not mentioned.get("addressed") else 2
+
+
 def claim_batch(
     state: dict,
     *,
@@ -457,14 +475,13 @@ def claim_batch(
         and item["replied_at"] is None
         and (platform is None or item["platform"] == platform)
     ]
-    # Owner C2C (chat_type private; only the owner is ingested on
-    # that lane) claims ahead of ordinary group items, however old
-    # the group backlog is (涛爸 2026-12-11: 私聊反应慢). Within a
-    # lane, received order is kept.
-    pending.sort(key=lambda item: (
-        0 if (item.get("platform") == "qq"
-              and item.get("chat_type") == "private") else 1,
-        item["received_at"]))
+    # Priority lanes (涛爸 2026-12-11 优化三件套): owner C2C
+    # private first, then @/name-addressed, then keyword/context
+    # addressed, then everything else — tiers never queue behind
+    # each other at claim time, however old the lower backlog is.
+    # Mesh rides last at the terminal (merged after claim).
+    pending.sort(key=lambda item: (priority_tier(item),
+                                   item["received_at"]))
     if not pending:
         return None
     busy_lanes = {
@@ -480,11 +497,12 @@ def claim_batch(
             break
     if lane is None:
         return None
-    batch = [
-        item
-        for item in pending
-        if (item["platform"], item["chat_id"]) == lane
-    ][:batch_size]
+    # Within the chosen lane keep received order (context), even
+    # though lane selection was priority-ordered.
+    batch = sorted(
+        (item for item in pending
+         if (item["platform"], item["chat_id"]) == lane),
+        key=lambda item: item["received_at"])[:batch_size]
     token = secrets.token_hex(8)
     for item in batch:
         item["status"] = CLAIMED

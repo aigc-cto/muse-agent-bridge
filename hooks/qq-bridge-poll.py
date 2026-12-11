@@ -191,24 +191,60 @@ def _inbox_wake():
     import time as _time
     inbox = os.path.expanduser("~/.local/state/qq-responder/inbox")
     try:
-        names = sorted(n for n in os.listdir(inbox)
-                       if n.startswith("batch-") and n.endswith(".json"))
+        names = [n for n in os.listdir(inbox)
+                 if n.startswith("batch-") and n.endswith(".json")]
     except OSError:
         return False
     if not names:
         return False
-    path = os.path.join(inbox, names[0])
-    woken_marker = path + ".woken"
+    # Priority lanes + wake dedupe (优化三件套): wake highest
+    # tier first (p0 owner DM ... p3 mesh-only; legacy names
+    # without tier count as p2), oldest within tier. The same
+    # batch key wakes at most once per 60s across ALL inbox
+    # files, so duplicate files/re-claims never double-wake.
+    def _tier(name):
+        parts = name.split("-")
+        if len(parts) > 1 and parts[1].startswith("p") \
+                and parts[1][1:].isdigit():
+            return int(parts[1][1:])
+        return 2
+
+    names.sort(key=lambda n: (_tier(n), n))
+    keys_path = os.path.join(
+        os.path.dirname(inbox), "woken-keys.json")
     try:
-        if _time.time() - os.path.getmtime(woken_marker) < 60:
-            return True  # already woken recently; stay quiet
-    except OSError:
-        pass
-    try:
-        with open(path, encoding="utf-8") as fh:
-            batch = json.load(fh)
+        with open(keys_path, encoding="utf-8") as fh:
+            woken_keys = json.load(fh)
     except (OSError, ValueError):
-        return True
+        woken_keys = {}
+    now = _time.time()
+    for name in names:
+        path = os.path.join(inbox, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                batch = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        ids = sorted(str(it.get("external_id") or "")
+                     for it in batch.get("items") or [])
+        mesh = sorted(str(m.get("id")) for m in
+                      batch.get("bot_messages") or []
+                      if isinstance(m, dict))
+        key = ",".join(ids) + "|" + ",".join(mesh)
+        if now - float(woken_keys.get(key) or 0) < 60:
+            continue  # duplicate wake dropped
+        woken_keys = {k: v for k, v in woken_keys.items()
+                      if now - float(v or 0) < 3600}
+        woken_keys[key] = now
+        try:
+            with open(keys_path, "w", encoding="utf-8") as fh:
+                json.dump(woken_keys, fh)
+        except OSError:
+            pass
+        break
+    else:
+        return True  # all batches woken within 60s; stay quiet
+    woken_marker = path + ".woken"
     try:
         with open(woken_marker, "w") as fh:
             fh.write(str(_time.time()))

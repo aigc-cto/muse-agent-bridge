@@ -105,5 +105,33 @@ class SupervisorDecision(unittest.TestCase):
         self.assertEqual(self.sup.STALE_AFTER, 30.0)
 
 
+class ParallelTierDedupe(unittest.TestCase):
+    """优化三件套: batch tier + key dedupe helpers."""
+
+    def setUp(self):
+        self.loop = load("qq-responder-loop.py")
+
+    def test_tiers(self):
+        self.assertEqual(self.loop.batch_tier(
+            {"items": [{"chat_type": "private"}]}), 0)
+        self.assertEqual(self.loop.batch_tier(
+            {"items": [{"mentioned": {"at": True}}]}), 1)
+        self.assertEqual(self.loop.batch_tier(
+            {"items": [{"mentioned": {"keyword": True}}]}), 2)
+        self.assertEqual(self.loop.batch_tier(
+            {"items": [], "bot_messages": [{"id": 1}]}), 3)
+
+    def test_key_stable_regardless_of_order(self):
+        a = {"items": [{"external_id": "B"}, {"external_id": "A"}],
+             "bot_messages": [{"id": 2}, {"id": 1}]}
+        b = {"items": [{"external_id": "A"}, {"external_id": "B"}],
+             "bot_messages": [{"id": 1}, {"id": 2}]}
+        self.assertEqual(self.loop.batch_key(a),
+                         self.loop.batch_key(b))
+
+    def test_max_inflight_default(self):
+        self.assertGreaterEqual(self.loop.MAX_INFLIGHT, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

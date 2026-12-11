@@ -84,59 +84,86 @@ def _cloud_main():
     client = _cloud_client()
     deadline = time.time() + MAX_WAIT
     batch_size = int(os.environ.get("QQ_BRIDGE_BATCH_SIZE", "3"))
-    # Long poll (2026-12-11): one claim request held up to 25s
-    # server side replaces the 0.2s short-poll + 2s mesh fetch
-    # churn that made every member terminal reconnect (and trip
-    # egress approvals) hundreds of times per idle minute. Idle
-    # cost: ~12 requests / 5 min on one keep-alive connection;
-    # the server returns the instant a batch or mesh message
-    # lands, so arrival latency does not grow. Against an old
-    # server that ignores wait_seconds (instant empty return)
-    # or on transport errors, idle backoff grows 1->2->5->10s
-    # instead of busy-looping.
     wait_seconds = float(os.environ.get(
         "QQ_BRIDGE_CLAIM_WAIT_SECONDS", "25"))
     wait_seconds = max(0.0, min(wait_seconds, 25.0))
+    # Push first (优化三件套, 2026-12-11): immediate claim for any
+    # backlog, then hold one SSE connection; the server pushes a
+    # wake event the instant pending/mesh lands and we claim at
+    # once. Repeated SSE failures fall back to long-poll claim
+    # (25s hold) with idle backoff — never busy-loop, never churn
+    # connections (one connection per 25s idle cycle either way).
+    push = os.environ.get("QQ_BRIDGE_PUSH", "1") != "0"
     backoff = 0.0
+    sse_failures = 0
     stop_heartbeat = _start_heartbeat_thread()
+
+    def claim_and_mesh(hold):
+        payload = client.call(
+            "POST", "/v1/claim",
+            {"bot": client.BOT, "batch_size": batch_size,
+             "wait_seconds": hold},
+            timeout=hold + 15)
+        try:
+            mesh = client.call(
+                "POST", "/v1/bot-message/fetch",
+                {"to_bot": client.BOT, "limit": 20})
+        except Exception:
+            mesh = {}
+        messages = mesh.get("messages") or []
+        if payload.get("count") or messages:
+            payload["terminal_mode"] = "cloud"
+            payload["bot_messages"] = messages
+            print(json.dumps(payload, ensure_ascii=False),
+                  flush=True)
+            return True
+        return False
+
     try:
         while time.time() < deadline:
             remaining = deadline - time.time()
-            hold = min(wait_seconds, max(0.0, remaining))
-            started = time.time()
             try:
-                payload = client.call(
-                    "POST", "/v1/claim",
-                    {"bot": client.BOT, "batch_size": batch_size,
-                     "wait_seconds": hold},
-                    timeout=hold + 15)
+                if claim_and_mesh(0.0):
+                    return 0
             except Exception:
                 backoff = min(10.0, backoff * 2 or 1.0)
                 time.sleep(min(backoff, max(0.0, remaining)))
                 continue
-            # Mesh every cycle, merged with any claimed batch, on
-            # the same keep-alive connection (no new connection,
-            # no extra egress approval). Fetching only on empty
-            # claim starved mesh behind queue batches.
+            backoff = 0.0
+            if push and sse_failures < 3:
+                try:
+                    woke = False
+                    for _event in client.stream_events(
+                            max_seconds=min(25.0, remaining)):
+                        woke = True
+                        break
+                    sse_failures = 0
+                    if woke:
+                        continue  # claim immediately at loop top
+                    continue  # clean 25s cycle end: reconnect
+                except Exception:
+                    sse_failures += 1
+                    backoff = min(10.0, backoff * 2 or 1.0)
+                    time.sleep(min(
+                        backoff,
+                        max(0.0, deadline - time.time())))
+                    continue
+            # Long-poll fallback (old server / SSE down).
+            hold = min(wait_seconds,
+                       max(0.0, deadline - time.time()))
+            started = time.time()
             try:
-                mesh = client.call(
-                    "POST", "/v1/bot-message/fetch",
-                    {"to_bot": client.BOT, "limit": 20})
+                if claim_and_mesh(hold):
+                    return 0
             except Exception:
-                mesh = {}
-            messages = mesh.get("messages") or []
-            if payload.get("count") or messages:
-                payload["terminal_mode"] = "cloud"
-                payload["bot_messages"] = messages
-                print(json.dumps(payload, ensure_ascii=False),
-                      flush=True)
-                return 0
-            elapsed = time.time() - started
-            if elapsed < 1.0:
-                # Old server / instant empty: back off, never spin.
                 backoff = min(10.0, backoff * 2 or 1.0)
-                time.sleep(min(backoff,
-                               max(0.0, deadline - time.time())))
+                time.sleep(min(
+                    backoff, max(0.0, deadline - time.time())))
+                continue
+            if time.time() - started < 1.0:
+                backoff = min(10.0, backoff * 2 or 1.0)
+                time.sleep(min(
+                    backoff, max(0.0, deadline - time.time())))
             else:
                 backoff = 0.0
     finally:

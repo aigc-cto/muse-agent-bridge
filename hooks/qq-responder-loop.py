@@ -46,6 +46,18 @@ qq-loop-supervisor.py checks that heartbeat every 5s and
 restarts the loop when it is >30s stale, without waiting for an
 agent wake; the poll-hook startup guard ensures the supervisor.
 
+Parallel lanes + wake dedupe (优化三件套, 2026-12-11): the loop
+no longer waits for one batch's ack before claiming the next —
+up to QQ_RESPONDER_MAX_INFLIGHT (default 3) batches sit in the
+inbox at once, each lease renewed by its own thread, so an owner
+DM is claimed and woken immediately even while a group batch is
+being processed (measured before: pending 6 / claimed 0 / oldest
+1392s behind 3 unacked batches). Inbox filenames carry the
+priority tier (p0 owner DM, p1 @/name, p2 keyword/context,
+p3 mesh-only) and the poll hook wakes highest tier first. A
+re-claimed batch whose key already sits unacked in the inbox is
+dropped without a second wake.
+
 Mesh auto-ack (2026-12-11): bot-to-bot mesh messages ride the
 same long-poll cycle (qq-wait-item merges them into the batch,
 same keep-alive connection). This loop dedupes them by message
@@ -82,6 +94,8 @@ MESH_SEEN = os.path.join(STATE_DIR, "mesh-seen.json")
 BOT = os.environ.get("QQ_CLOUD_BOT", "xiaopingan")
 WAITER_TIMEOUT = float(os.environ.get("QQ_RESPONDER_WAITER_TIMEOUT", "120"))
 HEARTBEAT_FILE = os.path.join(STATE_DIR, "loop-heartbeat.json")
+MAX_INFLIGHT = max(1, int(os.environ.get(
+    "QQ_RESPONDER_MAX_INFLIGHT", "3")))
 _PROGRESS = {"state": "starting", "last_progress_at": time.time()}
 
 
@@ -142,7 +156,7 @@ def run_waiter():
     # timeout is the kill switch for a waiter hung on a half-open
     # connection (xiaocongming 05:08-05:21 stall: no timeout, no
     # log, no heartbeat, never re-armed).
-    env.setdefault("QQ_WAIT_MAX", str(max(1, int(WAITER_TIMEOUT) - 10)))
+    env.setdefault("QQ_WAIT_MAX", "30")
     mark_progress("waiting")
     try:
         proc = subprocess.run(
@@ -247,6 +261,70 @@ def ack_mesh(ids):
         log("mesh ack error ids=%s %r" % (ids, exc))
 
 
+def batch_key(batch):
+    ids = sorted(str(it.get("external_id") or "")
+                 for it in batch.get("items") or [])
+    mesh = sorted(str(m.get("id")) for m in
+                  batch.get("bot_messages") or []
+                  if isinstance(m, dict))
+    return ",".join(ids) + "|" + ",".join(mesh)
+
+
+def batch_tier(batch):
+    items = batch.get("items") or []
+    if not items:
+        return 3  # mesh-only rides last
+    tier = 3
+    for it in items:
+        if it.get("chat_type") == "private":
+            return 0
+        mentioned = it.get("mentioned")
+        if isinstance(mentioned, dict) and (
+                mentioned.get("at") or mentioned.get("name")):
+            tier = min(tier, 1)
+        elif isinstance(mentioned, dict) and (
+                mentioned.get("keyword")
+                or mentioned.get("context")):
+            tier = min(tier, 2)
+        else:
+            tier = min(tier, 2)
+    return tier
+
+
+def inbox_keys():
+    keys = set()
+    try:
+        names = os.listdir(INBOX)
+    except OSError:
+        return keys
+    for fn in names:
+        if fn.startswith("batch-") and fn.endswith(".json"):
+            try:
+                with open(os.path.join(INBOX, fn),
+                          encoding="utf-8") as fh:
+                    keys.add(batch_key(json.load(fh)))
+            except Exception:
+                pass
+    return keys
+
+
+def _renew_thread(path, batch, deadline):
+    """Renew one inflight batch lease until ack/deadline; renew-0
+    (server terminal) auto-acks by deleting the inbox file."""
+    while os.path.exists(path) and time.time() < deadline:
+        time.sleep(RENEW_INTERVAL)
+        if not os.path.exists(path):
+            return
+        if renew_lease(batch) is False:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            log("batch %s auto-acked (renew 0)"
+                % os.path.basename(path))
+            return
+
+
 def main():
     os.makedirs(INBOX, exist_ok=True)
     lock_fh = open(LOCK, "w")
@@ -271,7 +349,23 @@ def main():
                 os.unlink(fp)
     except OSError:
         pass
+    inflight = {}  # path -> deadline
     while True:
+        # Prune acked / deadline-expired inflight slots. Expired
+        # files stay in the inbox (poll re-wakes); only the claim
+        # slot frees, and the lease lapses for server recycle.
+        for path, dl in list(inflight.items()):
+            if not os.path.exists(path):
+                log("batch %s acked" % os.path.basename(path))
+                del inflight[path]
+            elif time.time() >= dl:
+                log("ack timeout for %s; freeing slot"
+                    % os.path.basename(path))
+                del inflight[path]
+        if len(inflight) >= MAX_INFLIGHT:
+            touch_heartbeat()
+            time.sleep(1)
+            continue
         try:
             out = run_waiter()
         except Exception as exc:  # waiter crash: re-arm, never die
@@ -287,9 +381,6 @@ def main():
         except ValueError:
             log("waiter emitted non-JSON; re-arming")
             continue
-        # Mesh dedupe by id: strip already-seen messages (their
-        # ack was lost last cycle); ack them and, if nothing else
-        # is in the batch, drop it without waking the agent.
         mesh = batch.get("bot_messages") or []
         mesh_ids = [m.get("id") for m in mesh
                     if isinstance(m, dict) and m.get("id") is not None]
@@ -304,53 +395,37 @@ def main():
         if len(new_mesh) != len(mesh):
             batch["bot_messages"] = new_mesh
             out = json.dumps(batch, ensure_ascii=False)
-        name = "batch-%d-%d.json" % (int(time.time() * 1000),
-                                     os.getpid())
+        # Wake dedupe: same batch key already unacked in inbox ->
+        # drop, no second inbox file, no second wake.
+        if batch_key(batch) in inbox_keys():
+            log("duplicate batch dropped (already in inbox): %s"
+                % batch_key(batch)[:80])
+            if mesh_ids:
+                ack_mesh(mesh_ids)
+            continue
+        tier = batch_tier(batch)
+        batch["priority_tier"] = tier
+        out = json.dumps(batch, ensure_ascii=False)
+        name = "batch-p%d-%d-%d.json" % (
+            tier, int(time.time() * 1000), os.getpid())
         path = os.path.join(INBOX, name)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(out)
         os.replace(tmp, path)
         if mesh_ids:
-            # Inbox is durable: mark seen, then auto-ack. The
-            # agent reads mesh from the inbox batch; ack never
-            # waits on the agent.
             seen.update(int(i) for i in mesh_ids)
             save_mesh_seen(seen)
             ack_mesh(mesh_ids)
         count = batch.get("count") or len(batch.get("bot_messages")
                                            or [])
-        log("claimed batch %s count=%s; waiting ack" % (name, count))
-        # Mesh-only batches have no lease to renew and no server
-        # terminal signal; cap their ack wait so they cannot hold
-        # queue claiming for the full ACK_TIMEOUT.
         ack_timeout = ACK_TIMEOUT if batch.get("claim_token") else min(
             ACK_TIMEOUT, 120.0)
         deadline = time.time() + ack_timeout
-        last_renew = 0.0
-        auto_acked = False
-        while os.path.exists(path) and time.time() < deadline:
-            touch_heartbeat()
-            if time.time() - last_renew >= RENEW_INTERVAL:
-                if renew_lease(batch) is False:
-                    # Server renewed 0: batch is done/quarantined/
-                    # recycled. Auto-ack instead of holding the
-                    # lane until ack timeout.
-                    try:
-                        os.unlink(path)
-                    except OSError:
-                        pass
-                    auto_acked = True
-                    break
-                last_renew = time.time()
-            time.sleep(1)
-        if auto_acked:
-            log("batch %s auto-acked (renew 0); re-arming" % name)
-        elif os.path.exists(path):
-            log("ack timeout for %s; re-arming anyway" % name)
-        else:
-            log("batch %s acked; re-arming" % name)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        inflight[path] = deadline
+        if batch.get("claim_token"):
+            threading.Thread(
+                target=_renew_thread, args=(path, batch, deadline),
+                daemon=True).start()
+        log("claimed batch %s count=%s tier=%d inflight=%d"
+            % (name, count, tier, len(inflight)))

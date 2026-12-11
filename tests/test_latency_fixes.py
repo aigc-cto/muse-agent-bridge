@@ -166,3 +166,44 @@ class TestInferQuote(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPriorityTiers(unittest.TestCase):
+    """优化三件套分级: owner DM > @/name > keyword/context."""
+
+    def _add(self, state, eid, chat, chat_type, mentioned, now):
+        item = queue_core.enqueue(
+            state, platform="qq", external_id=eid, chat_id=chat,
+            chat_type=chat_type, sender_id="U", sender_name="u",
+            is_bot=False, text="hi", date=None,
+            item_class=queue_core.CLASS_REQUEST, now=now)
+        item["mentioned"] = mentioned
+        return item
+
+    def test_tier_order_claims_dm_then_at_then_keyword(self):
+        now = time.time()
+        state = {"owner_id": "O", "queue": []}
+        self._add(state, "KW", "G1", "group",
+                  {"keyword": True, "addressed": True}, now - 300)
+        self._add(state, "AT", "G2", "group",
+                  {"at": True, "addressed": True}, now - 200)
+        self._add(state, "DM", "O", "private",
+                  {"at": True, "addressed": True}, now - 100)
+        got = []
+        for _ in range(3):
+            batch = queue_core.claim_batch(
+                state, platform="qq", now=now)
+            got.append(batch["items"][0]["external_id"])
+            for it in batch["items"]:
+                it["status"] = "done"
+        self.assertEqual(got, ["DM", "AT", "KW"])
+
+    def test_priority_tier_values(self):
+        self.assertEqual(queue_core.priority_tier(
+            {"platform": "qq", "chat_type": "private"}), 0)
+        self.assertEqual(queue_core.priority_tier(
+            {"mentioned": {"name": True}}), 1)
+        self.assertEqual(queue_core.priority_tier(
+            {"mentioned": {"context": True}}), 2)
+        self.assertEqual(queue_core.priority_tier(
+            {"mentioned": {"addressed": False}}), 3)

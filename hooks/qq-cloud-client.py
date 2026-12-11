@@ -225,6 +225,58 @@ def call(method, path, body=None, timeout=None):
                 raise
 
 
+def stream_events(bot=None, max_seconds=25.0, timeout=35.0):
+    """SSE push stream (优化三件套之推送): yields wake dicts the
+    instant the server sees claimable pending/mesh for this bot.
+    One dedicated connection per 25s cycle (under proxy timeouts);
+    caller reconnects and falls back to long-poll claim after
+    repeated failures. Raises on transport/HTTP error."""
+    if not ensure_tunnel():
+        raise RuntimeError("cloud API endpoint unavailable")
+    parts = _api_parts()
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            parts.hostname, port, timeout=timeout,
+            context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(
+            parts.hostname, port, timeout=timeout)
+    path = _request_path(
+        "/v1/events?bot=%s&max_seconds=%s"
+        % (bot or BOT, max(0.1, min(float(max_seconds), 25.0))))
+    try:
+        conn.request("GET", path, headers={
+            "Authorization": "Bearer " + _token(),
+            "Accept": "text/event-stream",
+            "Connection": "close",
+        })
+        resp = conn.getresponse()
+        if resp.status != 200:
+            resp.read()
+            raise RuntimeError(
+                "events stream HTTP %s" % resp.status)
+        event = None
+        while True:
+            line = resp.readline()
+            if not line:
+                return
+            text = line.decode("utf-8", "replace").strip()
+            if text.startswith("event:"):
+                event = text.split(":", 1)[1].strip()
+            elif text.startswith("data:") and event == "wake":
+                try:
+                    yield json.loads(text.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+                event = None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
