@@ -183,7 +183,14 @@ def _connection():
     return conn
 
 
-def call(method, path, body=None):
+def call(method, path, body=None, timeout=None):
+    """One API call on the keep-alive connection.
+
+    ``timeout`` (seconds) overrides the socket timeout for this
+    call — long-poll claim holds up to 25s server side, so the
+    socket must outwait it plus margin or every idle cycle would
+    tear the connection down and re-handshake (the high-frequency
+    reconnect / egress-approval churn this replaces)."""
     if not ensure_tunnel():
         raise RuntimeError("cloud API endpoint unavailable")
     data = None
@@ -195,6 +202,10 @@ def call(method, path, body=None):
     for attempt in (1, 2):
         try:
             conn = _connection()
+            if timeout is not None:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
             conn.request(method, _request_path(path), body=data,
                          headers=headers)
             resp = conn.getresponse()
@@ -219,6 +230,8 @@ def main(argv=None):
     sub.add_parser("health")
     p = sub.add_parser("claim")
     p.add_argument("--batch-size", type=int, default=5)
+    p.add_argument("--wait-seconds", type=float, default=0,
+                   help="long-poll hold, server caps at 25")
     sub.add_parser("renew")  # stdin JSON {external_ids, claim_token}
     p = sub.add_parser("reply-cycle")
     p.add_argument("external_id")
@@ -250,8 +263,11 @@ def main(argv=None):
     if args.cmd == "health":
         result = call("GET", "/v1/health")
     elif args.cmd == "claim":
+        wait = max(0.0, min(args.wait_seconds, 25.0))
         result = call("POST", "/v1/claim",
-                      {"bot": BOT, "batch_size": args.batch_size})
+                      {"bot": BOT, "batch_size": args.batch_size,
+                       "wait_seconds": wait},
+                      timeout=wait + 15)
     elif args.cmd == "renew":
         # Claim token via stdin, never argv (visible in ps).
         req = json.loads(sys.stdin.read() or "{}")

@@ -78,30 +78,45 @@ def _cloud_main():
     client = _cloud_client()
     deadline = time.time() + MAX_WAIT
     batch_size = int(os.environ.get("QQ_BRIDGE_BATCH_SIZE", "3"))
-    last_heartbeat = 0.0
-    last_mesh = 0.0
-    while time.time() < deadline:
-        now = time.time()
-        if qq_adapter is not None and now - last_heartbeat >= 5:
+    # Long poll (2026-12-11): one claim request held up to 25s
+    # server side replaces the 0.2s short-poll + 2s mesh fetch
+    # churn that made every member terminal reconnect (and trip
+    # egress approvals) hundreds of times per idle minute. Idle
+    # cost: ~12 requests / 5 min on one keep-alive connection;
+    # the server returns the instant a batch or mesh message
+    # lands, so arrival latency does not grow. Against an old
+    # server that ignores wait_seconds (instant empty return)
+    # or on transport errors, idle backoff grows 1->2->5->10s
+    # instead of busy-looping.
+    wait_seconds = float(os.environ.get(
+        "QQ_BRIDGE_CLAIM_WAIT_SECONDS", "25"))
+    wait_seconds = max(0.0, min(wait_seconds, 25.0))
+    backoff = 0.0
+    stop_heartbeat = _start_heartbeat_thread()
+    try:
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            hold = min(wait_seconds, max(0.0, remaining))
+            started = time.time()
             try:
-                qq_adapter.touch_heartbeat("intake")
+                payload = client.call(
+                    "POST", "/v1/claim",
+                    {"bot": client.BOT, "batch_size": batch_size,
+                     "wait_seconds": hold},
+                    timeout=hold + 15)
             except Exception:
-                pass
-            last_heartbeat = now
-        try:
-            payload = client.call(
-                "POST", "/v1/claim",
-                {"bot": client.BOT, "batch_size": batch_size})
-        except Exception:
-            time.sleep(POLL)
-            continue
-        if payload.get("count"):
-            payload["terminal_mode"] = "cloud"
-            payload["bot_messages"] = []
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
-            return 0
-        if now - last_mesh >= 2:
-            last_mesh = now
+                backoff = min(10.0, backoff * 2 or 1.0)
+                time.sleep(min(backoff, max(0.0, remaining)))
+                continue
+            if payload.get("count"):
+                payload["terminal_mode"] = "cloud"
+                payload["bot_messages"] = []
+                print(json.dumps(payload, ensure_ascii=False),
+                      flush=True)
+                return 0
+            # Mesh: server flags mesh_pending when a bot message
+            # landed during the hold; also check once per cycle
+            # so an old server (no flag) still delivers mesh.
             try:
                 mesh = client.call(
                     "POST", "/v1/bot-message/fetch",
@@ -115,9 +130,42 @@ def _cloud_main():
                 print(json.dumps(payload, ensure_ascii=False),
                       flush=True)
                 return 0
-        time.sleep(POLL)
+            elapsed = time.time() - started
+            if elapsed < 1.0:
+                # Old server / instant empty: back off, never spin.
+                backoff = min(10.0, backoff * 2 or 1.0)
+                time.sleep(min(backoff,
+                               max(0.0, deadline - time.time())))
+            else:
+                backoff = 0.0
+    finally:
+        stop_heartbeat.set()
     print("TIMEOUT", flush=True)
     return 0
+
+
+def _start_heartbeat_thread():
+    """Touch the intake heartbeat every 5s while a long-poll
+    claim is held (the main thread is blocked in the request;
+    the watchdog calls >20s stale a dead responder)."""
+    import threading
+    stop = threading.Event()
+    if qq_adapter is None:
+        return stop
+
+    def beat():
+        while not stop.wait(5):
+            try:
+                qq_adapter.touch_heartbeat("intake")
+            except Exception:
+                pass
+
+    try:
+        qq_adapter.touch_heartbeat("intake")
+    except Exception:
+        pass
+    threading.Thread(target=beat, daemon=True).start()
+    return stop
 
 
 def main():
