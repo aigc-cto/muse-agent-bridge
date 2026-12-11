@@ -1446,6 +1446,9 @@ def _ensure_adapter_state(state: dict) -> dict:
     """
     state.setdefault("owner_id", None)
     state.setdefault("group_id", None)
+    # Humans who have DM'd this bot (friend relation proven); the
+    # cloud /v1/c2c-send endpoint may only send to owner + these.
+    state.setdefault("c2c_contacts", [])
     keywords_mod.ensure_keyword_state(state)
     return state
 
@@ -2252,6 +2255,8 @@ def ingest_c2c(state: dict, data: dict, *, now: float | None = None,
           f"content={data.get('content')!r} owner={state.get('owner_id')!r} "
           f"attachments={len(data.get('attachments') or [])}",
           flush=True)
+    if sender_id and sender_id not in state["c2c_contacts"]:
+        state["c2c_contacts"] = (state["c2c_contacts"] + [sender_id])[-100:]
     owner_id = state.get("owner_id")
     if owner_id is None or sender_id != owner_id:
         return None

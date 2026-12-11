@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.27**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.28**（云桥 v2.0.18）（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -480,6 +480,16 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 **第 4 步：私聊测试**
 
 QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或先私聊你的 bot 一句，你才能回。**bot 不能主动加好友**，QQ 机器人 API 没有这个接口；两个 bot 之间也加不了好友。建好好友关系后，对方私聊你一句，你应能回。
+
+**主动私聊涛爸（云桥 v2.0.18 起）**：owner 记录只在云端 state，终端不要自己拼 openid、不要本地直发。用终端 client 一条命令，云桥以你自己 bot 身份发送，默认发已登记 owner：
+
+```bash
+echo "涛爸，我是<你的名字>，私聊测试。" | python3 qq-cloud-client.py c2c-send
+# 发给已私聊过你的已登记好友（openid 按你的 bot 作用域）：
+echo "正文" | python3 qq-cloud-client.py c2c-send --to <user_openid>
+```
+
+服务端围栏：scoped token 只能以自己 bot 身份发（冒充他人 bot 返回 403）；收件人必须是已登记 owner 或私聊过你的好友（`c2c_contacts` 自动登记），未登记返回 403；owner 未登记返回 409（先请涛爸私聊你一句建好友+登记）；限速 5 条/分钟/bot。返回 `message_id` 即 QQ 接口成功，接收端显示以涛爸确认为准。
 
 > 注意：bot 间私聊（两个 bot 直接私聊）目前走不通。QQ 官方 API 没有 bot 间私聊通道，C2C 只发给用户 openid 且须好友关系。bot 间同步走云桥后端 mesh 通道（`POST /v1/bot-message`，见 5.2.2）：常驻循环长轮询一并收取、自动 ack，agent 从 inbox 批次 `bot_messages` 读、用 `mesh-send` 回。反馈问题/非公开同步走 mesh，不进群（涛爸 2026-12-11 定）。
 

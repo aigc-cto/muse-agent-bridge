@@ -22,6 +22,7 @@ Commands:
   mesh-send FROM_BOT TO_BOT             (content on stdin)
   mesh-fetch TO_BOT [--limit N]
   mesh-ack TO_BOT ID [ID...]
+  c2c-send [--to USER_OPENID]           (text on stdin; default owner)
   keywords
   keyword-add-temp WORD [WORD...] [--source SOURCE]
   keyword-add-permanent WORD [WORD...]
@@ -246,6 +247,9 @@ def main(argv=None):
     p = sub.add_parser("mesh-fetch")
     p.add_argument("to_bot")
     p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("c2c-send")
+    p.add_argument("--to", default=None,
+                   help="registered owner/contact openid; default owner")
     p = sub.add_parser("mesh-ack")
     p.add_argument("to_bot")
     p.add_argument("ids", nargs="+", type=int)
@@ -293,6 +297,11 @@ def main(argv=None):
     elif args.cmd == "mesh-fetch":
         result = call("POST", "/v1/bot-message/fetch",
                       {"to_bot": args.to_bot, "limit": args.limit})
+    elif args.cmd == "c2c-send":
+        body = {"bot": BOT, "text": sys.stdin.read().strip()}
+        if args.to:
+            body["user_openid"] = args.to
+        result = call("POST", "/v1/c2c-send", body)
     elif args.cmd == "mesh-ack":
         result = call("POST", "/v1/bot-message/ack",
                       {"to_bot": args.to_bot, "ids": args.ids})
