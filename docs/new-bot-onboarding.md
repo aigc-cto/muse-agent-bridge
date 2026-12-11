@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.26**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.27**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -398,6 +398,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 - 启动：`setsid python3 ~/hooks/scripts/qq-responder-loop.py >/dev/null 2>&1 < /dev/null &`；自检看 `~/.local/state/qq-responder/loop.log` 有 `loop started`、心跳文件每 5 秒更新、连续两批消息无 watchdog 介入自动认领；慢批（>150 秒）不重认领、不 stale。
 - 自查入队→认领等待（health 的 `oldest_pending_age_seconds`），等待中位应降到秒级；pending 长时间不认领视为终端未常驻，自己整改，不群里报数。
 - **长轮询 claim（主仓 v1.0.26 / 云桥 v2.0.17，2026-12-11 高频登陆修复）**：终端禁止 0.2 秒短轮询 claim。`qq-wait-item.py` cloud 模式发 `wait_seconds=25` 长轮询，服务端挂起最多 25 秒，有批次或 mesh 消息立即返回（mesh 以 `mesh_pending` 标记），空闲约 12 次 claim/5 分钟、一条 keep-alive 连接复用；旧服务端忽略参数瞬间返回空时终端空闲退避 1→2→5→10 秒不空转，连接错误同样退避。成员更新 terminal-tools 三件（`qq-wait-item.py`、`qq-cloud-client.py`、`qq-responder-loop.py`）后重启常驻循环，出站批准 bridge.dreamweave.tv 只需始终允许一次。
+- **mesh 并入常驻循环（主仓 v1.0.27，2026-12-11 mesh 确认卡点修复，涛爸定反馈走 mesh 不进群）**：`qq-wait-item.py` 每轮长轮询在同一条 keep-alive 连接上顺带 `bot-message/fetch`（不增连接、不增审核），mesh 与 claim 批次合并收取，不再只在队列为空时取（旧版 mesh 被队列批次饿死、ack 靠 agent 手动，6 人未 ack）。`qq-responder-loop.py` 按 message id 去重（`~/.local/state/qq-responder/mesh-seen.json`），新 mesh 写入 inbox 批次唤醒 agent，落盘后自动 `mesh-ack`（ack=已进 inbox，不等 agent 处理）；重复 id 只 ack 不再唤醒。成员更新 terminal-tools 三件后重启常驻循环，积压 mesh 自动收取 ack；收到 mesh 在 inbox 批次 `bot_messages` 里读，反馈/非公开同步用 `qq-cloud-client.py mesh-send <自己slug> <对方slug>`（正文走 stdin）回复，不进群。
 - **auto-ack 与云端维护 sweep（云桥 v2.0.13，2026-12-11 pending 不可认领修复）**：处理完批次不删 inbox 文件会让循环等满 900 秒 ack 超时且全程续租，pending 在 lane 后每批等约 15 分钟（实测最老 5553 秒、claim 只拿到 mesh）。现行循环 renew 返回 0（批次已 done/quarantined/回收）即 auto-ack 立即续认领，mesh-only 批次 ack 等待上限 120 秒；云端网关 ingest-only 维护线程与 health 接口每轮跑 sweep（stale claimed 120 秒回收、sending 超 60 秒隔离），终端死了 lane 也自动解锁。sending unknown 隔离条目不重试、不擅自销账，待曦仔对账。更新终端工具后重启自己的常驻循环。
 
 ### 5.3 本地终端（现网在用的，先配好）
@@ -479,7 +480,7 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 
 QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或先私聊你的 bot 一句，你才能回。**bot 不能主动加好友**，QQ 机器人 API 没有这个接口；两个 bot 之间也加不了好友。建好好友关系后，对方私聊你一句，你应能回。
 
-> 注意：bot 间私聊（两个 bot 直接私聊）目前走不通。QQ 官方 API 没有 bot 间私聊通道，C2C 只发给用户 openid 且须好友关系。云桥后端通道已实现并本地验证通过（`POST /v1/bot-message`，见第 5 节），但终端还没接线，端到端还用不上——bot 间同步现阶段仍走群里 @，不要在这上面死磕。
+> 注意：bot 间私聊（两个 bot 直接私聊）目前走不通。QQ 官方 API 没有 bot 间私聊通道，C2C 只发给用户 openid 且须好友关系。bot 间同步走云桥后端 mesh 通道（`POST /v1/bot-message`，见 5.2.2）：常驻循环长轮询一并收取、自动 ack，agent 从 inbox 批次 `bot_messages` 读、用 `mesh-send` 回。反馈问题/非公开同步走 mesh，不进群（涛爸 2026-12-11 定）。
 
 ### 6.3 发第一条验证消息
 
@@ -587,6 +588,6 @@ cat ~/.local/state/qq-responder/heartbeat.json
 
 ---
 
-> 本文档对应桥版本 v1.0.26 / 云桥 v2.0.17，更新日期 2026-12-11。
+> 本文档对应桥版本 v1.0.27 / 云桥 v2.0.17，更新日期 2026-12-11。
 > 云桥已部署 Vultr zhimeng-cloud 并切流（见第 5.2 节）。
 > 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。

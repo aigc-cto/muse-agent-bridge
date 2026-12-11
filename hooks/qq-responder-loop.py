@@ -34,6 +34,16 @@ POST /v1/renew every QQ_RESPONDER_RENEW_INTERVAL seconds
 rotates, so fence discipline is unchanged. Ack timeout defaults
 to 900s: only a truly dead turn hits it, the loop then re-arms
 and the lease lapses 120s after the last renewal for recycle.
+
+Mesh auto-ack (2026-12-11): bot-to-bot mesh messages ride the
+same long-poll cycle (qq-wait-item merges them into the batch,
+same keep-alive connection). This loop dedupes them by message
+id (mesh-seen.json), writes new ones into the inbox batch that
+wakes the agent, and only then auto-acks server-side — ack
+means "durably in the inbox", never agent-handled, and never
+depends on the agent remembering to ack. A batch whose mesh is
+all already-seen (ack lost last cycle) is acked and dropped
+without waking the agent again.
 """
 import fcntl
 import json
@@ -54,6 +64,8 @@ RENEW_INTERVAL = float(
     os.environ.get("QQ_RESPONDER_RENEW_INTERVAL", "30"))
 CLOUD_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "qq-cloud-client.py")
+MESH_SEEN = os.path.join(STATE_DIR, "mesh-seen.json")
+BOT = os.environ.get("QQ_CLOUD_BOT", "xiaopingan")
 
 
 def log(msg):
@@ -89,16 +101,25 @@ def run_waiter():
 def renew_lease(batch):
     """Roll the claimed batch lease; token via stdin, never argv.
 
-    Mesh-only batches carry no claim token and need no renewal.
-    Failure is logged, never fatal: the next interval retries,
-    and the 120s lease tolerates several missed renewals.
+    Returns True while the batch is still ours, False when the
+    server renewed 0 items (batch done/quarantined/recycled — the
+    turn finished without acking, or the lease was lost), None on
+    transport error (retry next interval; 120s lease tolerates
+    several misses). Mesh-only batches carry no claim token.
+
+    Root cause (2026-12-11): processed batches whose inbox file
+    was never deleted held this loop for the full 900s ack
+    timeout, renewing the lease the whole time, so pending behind
+    the lane waited ~15min per batch (oldest 5553s) and claim
+    returned mesh only. Renew-0 is the server-side proof the
+    batch is terminal: auto-ack and re-arm immediately.
     """
     token = batch.get("claim_token")
     ids = [str(it.get("external_id") or "")
            for it in batch.get("items") or []]
     ids = [i for i in ids if i]
     if not token or not ids:
-        return
+        return None
     env = dict(os.environ)
     env.setdefault("QQ_BRIDGE_TERMINAL_MODE", "cloud")
     try:
@@ -110,8 +131,54 @@ def renew_lease(batch):
         result = json.loads((proc.stdout or "").strip() or "{}")
         if not result.get("ok"):
             log("lease renew not ok: %s" % (result,))
+            return False
+        return True
     except Exception as exc:
         log("lease renew error %r" % (exc,))
+        return None
+
+
+def load_mesh_seen():
+    try:
+        with open(MESH_SEEN, encoding="utf-8") as fh:
+            return set(int(i) for i in json.load(fh))
+    except Exception:
+        return set()
+
+
+def save_mesh_seen(seen):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = MESH_SEEN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(sorted(seen)[-2000:], fh)
+        os.replace(tmp, MESH_SEEN)
+    except OSError:
+        pass
+
+
+def ack_mesh(ids):
+    """Auto-ack mesh ids already durably written to the inbox
+    (or already seen). Failure is logged, never fatal: the ids
+    stay unread server-side, are re-fetched next cycle, deduped
+    by id here, and acked then."""
+    ids = [int(i) for i in ids if i is not None]
+    if not ids:
+        return
+    env = dict(os.environ)
+    env.setdefault("QQ_BRIDGE_TERMINAL_MODE", "cloud")
+    try:
+        proc = subprocess.run(
+            [sys.executable, CLOUD_CLIENT, "mesh-ack", BOT]
+            + [str(i) for i in ids],
+            capture_output=True, text=True, env=env, timeout=20)
+        result = json.loads((proc.stdout or "").strip() or "{}")
+        if result.get("ok"):
+            log("mesh auto-acked ids=%s" % (ids,))
+        else:
+            log("mesh ack not ok ids=%s: %s" % (ids, result))
+    except Exception as exc:
+        log("mesh ack error ids=%s %r" % (ids, exc))
 
 
 def main():
@@ -125,6 +192,17 @@ def main():
     with open(PIDFILE, "w") as fh:
         fh.write(str(os.getpid()))
     log("loop started pid=%d" % os.getpid())
+    # Prune stale unacked batch files from previous runs (they are
+    # records of batches long recycled/quarantined server-side;
+    # keeping them only confuses ack accounting).
+    try:
+        cutoff = time.time() - max(ACK_TIMEOUT, 3600.0)
+        for fn in os.listdir(INBOX):
+            fp = os.path.join(INBOX, fn)
+            if fn.startswith("batch-") and os.path.getmtime(fp) < cutoff:
+                os.unlink(fp)
+    except OSError:
+        pass
     while True:
         try:
             out = run_waiter()
@@ -141,6 +219,23 @@ def main():
         except ValueError:
             log("waiter emitted non-JSON; re-arming")
             continue
+        # Mesh dedupe by id: strip already-seen messages (their
+        # ack was lost last cycle); ack them and, if nothing else
+        # is in the batch, drop it without waking the agent.
+        mesh = batch.get("bot_messages") or []
+        mesh_ids = [m.get("id") for m in mesh
+                    if isinstance(m, dict) and m.get("id") is not None]
+        seen = load_mesh_seen()
+        new_mesh = [m for m in mesh
+                    if isinstance(m, dict)
+                    and int(m.get("id") or 0) not in seen]
+        if mesh_ids and not batch.get("count") and not new_mesh:
+            ack_mesh(mesh_ids)
+            touch_heartbeat()
+            continue
+        if len(new_mesh) != len(mesh):
+            batch["bot_messages"] = new_mesh
+            out = json.dumps(batch, ensure_ascii=False)
         name = "batch-%d-%d.json" % (int(time.time() * 1000),
                                      os.getpid())
         path = os.path.join(INBOX, name)
@@ -148,18 +243,42 @@ def main():
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(out)
         os.replace(tmp, path)
+        if mesh_ids:
+            # Inbox is durable: mark seen, then auto-ack. The
+            # agent reads mesh from the inbox batch; ack never
+            # waits on the agent.
+            seen.update(int(i) for i in mesh_ids)
+            save_mesh_seen(seen)
+            ack_mesh(mesh_ids)
         count = batch.get("count") or len(batch.get("bot_messages")
                                            or [])
         log("claimed batch %s count=%s; waiting ack" % (name, count))
-        deadline = time.time() + ACK_TIMEOUT
+        # Mesh-only batches have no lease to renew and no server
+        # terminal signal; cap their ack wait so they cannot hold
+        # queue claiming for the full ACK_TIMEOUT.
+        ack_timeout = ACK_TIMEOUT if batch.get("claim_token") else min(
+            ACK_TIMEOUT, 120.0)
+        deadline = time.time() + ack_timeout
         last_renew = 0.0
+        auto_acked = False
         while os.path.exists(path) and time.time() < deadline:
             touch_heartbeat()
             if time.time() - last_renew >= RENEW_INTERVAL:
-                renew_lease(batch)
+                if renew_lease(batch) is False:
+                    # Server renewed 0: batch is done/quarantined/
+                    # recycled. Auto-ack instead of holding the
+                    # lane until ack timeout.
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    auto_acked = True
+                    break
                 last_renew = time.time()
             time.sleep(1)
-        if os.path.exists(path):
+        if auto_acked:
+            log("batch %s auto-acked (renew 0); re-arming" % name)
+        elif os.path.exists(path):
             log("ack timeout for %s; re-arming anyway" % name)
         else:
             log("batch %s acked; re-arming" % name)

@@ -71,10 +71,16 @@ def _cloud_main():
     Latency shape: claim runs on the main thread so the
     cloud client's keep-alive connection is actually reused (the
     old per-loop ThreadPool created a fresh thread + connection
-    every 0.2s); mesh is fetched at most every 2s and never blocks
-    a claimed batch; heartbeat touches at most every 5s instead of
-    writing a file every poll.  Mesh messages are emitted un-acked;
-    the agent acks after handling (at-least-once)."""
+    every 0.2s); heartbeat touches at most every 5s instead of
+    writing a file every poll.
+
+    Mesh (2026-12-11 ack-starvation fix): mesh is fetched every
+    cycle on the same keep-alive connection (no new connection),
+    merged into the claimed batch instead of only when the queue
+    is empty — the old shape starved mesh behind any queue batch
+    and left acking to the agent, so 6 members never acked. The
+    resident loop dedupes by message id, writes mesh into the
+    inbox batch that wakes the agent, then auto-acks."""
     client = _cloud_client()
     deadline = time.time() + MAX_WAIT
     batch_size = int(os.environ.get("QQ_BRIDGE_BATCH_SIZE", "3"))
@@ -108,15 +114,10 @@ def _cloud_main():
                 backoff = min(10.0, backoff * 2 or 1.0)
                 time.sleep(min(backoff, max(0.0, remaining)))
                 continue
-            if payload.get("count"):
-                payload["terminal_mode"] = "cloud"
-                payload["bot_messages"] = []
-                print(json.dumps(payload, ensure_ascii=False),
-                      flush=True)
-                return 0
-            # Mesh: server flags mesh_pending when a bot message
-            # landed during the hold; also check once per cycle
-            # so an old server (no flag) still delivers mesh.
+            # Mesh every cycle, merged with any claimed batch, on
+            # the same keep-alive connection (no new connection,
+            # no extra egress approval). Fetching only on empty
+            # claim starved mesh behind queue batches.
             try:
                 mesh = client.call(
                     "POST", "/v1/bot-message/fetch",
@@ -124,7 +125,7 @@ def _cloud_main():
             except Exception:
                 mesh = {}
             messages = mesh.get("messages") or []
-            if messages:
+            if payload.get("count") or messages:
                 payload["terminal_mode"] = "cloud"
                 payload["bot_messages"] = messages
                 print(json.dumps(payload, ensure_ascii=False),
