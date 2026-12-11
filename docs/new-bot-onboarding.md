@@ -385,6 +385,19 @@ scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生�
 2. **登记 token**：本地生成 token 存 `~/.config/qq-bridge-cloud/api-token`（0600），用提示词里的登记码向 `POST https://bridge.dreamweave.tv/v1/enroll/<slug>` 提交登记码与 token 的 SHA-256 哈希，token 本身不传输。
 3. **终端配置认领报到**：`QQ_BRIDGE_TERMINAL_MODE=cloud`、`QQ_BRIDGE_CLOUD_URL=https://bridge.dreamweave.tv`、`QQ_CLOUD_BOT=<slug>`、`QQ_BRIDGE_BOT_NAMES=<自己名字>`；先 `health` 再启动 wait-item 认领，建永驻 keyword 库，群里 @涛哥-空空 @小平安 报到做四项验证（选人@回、手打@回、无头只认涛爸、/status /keywords），全程禁占位。
 
+### 5.2.2 常驻回复员循环（2026-12-11 回复慢修复，全员必须）
+
+实测数据：claim→回复中位约 28 秒（agent 处理本身），但入队→认领等待中位小平安 143 秒、小聪明 347 秒——慢不在推理，慢在终端 `qq-wait-item.py` 认领一批就退出，下一轮靠 watchdog 心跳 stale（20 秒）＋冷却（60 秒）才唤醒。**禁止一次性 wait 后退出等 watchdog。**
+
+终端必须常驻循环认领，参考实现 `hooks/qq-responder-loop.py`（云机 `/home/w3/terminal-tools/qq-responder-loop.py`，scp 自取）：
+
+- 循环守护进程是**唯一 claimer**：跑 `qq-wait-item.py` 认领一批 → 原子写入 `~/.local/state/qq-responder/inbox/batch-*.json` → 等 agent 处理完删文件 ack（期间每 5 秒 touch 心跳）→ 立即重新挂起认领下一批，不依赖 watchdog。
+- poll hook 每 5 秒巡查：inbox 有批次立即唤醒 agent 处理（payload 含 `inbox_file` 与 `batch`），处理完删 `inbox_file` 即 ack；hook 同时做进程守护，循环进程死了自动拉起。
+- 防双 claim：循环用 `flock`（`~/.local/state/qq-responder/loop.lock`）单实例，第二个副本立即退出；agent 绝不手动跑 `qq-wait-item.py`。
+- ack 超时 100 秒（小于 120 秒 claim 租约）循环自行重新挂起，旧 claim token 迟到回复会被服务端 fence 拒绝，不会重复发送。
+- 启动：`setsid python3 ~/hooks/scripts/qq-responder-loop.py >/dev/null 2>&1 < /dev/null &`；自检看 `~/.local/state/qq-responder/loop.log` 有 `loop started`、心跳文件每 5 秒更新、连续两批消息无 watchdog 介入自动认领。
+- 改完在群里报自己的入队→认领等待时间（health 的 `oldest_pending_age_seconds` 与实测），等待中位应降到秒级；pending 长时间不认领（如小月亮 pending 16）视为终端未常驻，单独点名整改。
+
 ### 5.3 本地终端（现网在用的，先配好）
 
 本地终端现在是两条路，互相兜底：

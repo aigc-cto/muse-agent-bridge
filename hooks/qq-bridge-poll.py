@@ -127,6 +127,91 @@ def _filter_batch(store, batch_items):
     ]
 
 
+def _ensure_responder_loop():
+    """Process guard: the resident loop (qq-responder-loop.py) is
+    the sole claimer. If its flock is free it has died; respawn it
+    detached (throttled to once per 30s). The loop's own flock
+    arbitrates races, so a duplicate spawn exits harmlessly."""
+    import fcntl
+    import subprocess
+    import time as _time
+    state_dir = os.path.expanduser("~/.local/state/qq-responder")
+    os.makedirs(os.path.join(state_dir, "inbox"), exist_ok=True)
+    lock_path = os.path.join(state_dir, "loop.lock")
+    try:
+        fh = open(lock_path, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return  # loop alive
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+    except OSError:
+        return
+    marker = os.path.join(state_dir, "loop.spawned")
+    try:
+        if _time.time() - os.path.getmtime(marker) < 30:
+            return
+    except OSError:
+        pass
+    try:
+        with open(marker, "w") as fh:
+            fh.write(str(_time.time()))
+        loop = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "qq-responder-loop.py")
+        with open(os.path.join(state_dir, "loop.out"), "ab") as out:
+            subprocess.Popen(
+                [sys.executable, loop], stdout=out, stderr=out,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+                env=dict(os.environ, QQ_BRIDGE_TERMINAL_MODE="cloud"))
+    except OSError:
+        pass
+
+
+def _inbox_wake():
+    """Wake the agent immediately when the resident loop has
+    claimed a batch into the inbox. Re-wake every 60s while the
+    batch stays unacked (agent deletes the file after handling)."""
+    import time as _time
+    inbox = os.path.expanduser("~/.local/state/qq-responder/inbox")
+    try:
+        names = sorted(n for n in os.listdir(inbox)
+                       if n.startswith("batch-") and n.endswith(".json"))
+    except OSError:
+        return False
+    if not names:
+        return False
+    path = os.path.join(inbox, names[0])
+    woken_marker = path + ".woken"
+    try:
+        if _time.time() - os.path.getmtime(woken_marker) < 60:
+            return True  # already woken recently; stay quiet
+    except OSError:
+        pass
+    try:
+        with open(path, encoding="utf-8") as fh:
+            batch = json.load(fh)
+    except (OSError, ValueError):
+        return True
+    try:
+        with open(woken_marker, "w") as fh:
+            fh.write(str(_time.time()))
+    except OSError:
+        pass
+    print(json.dumps({
+        "terminal_mode": "cloud",
+        "inbox_file": path,
+        "batch": batch,
+        "note": "resident loop claimed this batch; handle it via "
+                "qq-cloud-client.py reply-cycle/done, then delete "
+                "inbox_file to ack so the loop claims the next "
+                "batch. Never run qq-wait-item.py manually: the "
+                "loop is the sole claimer.",
+    }, ensure_ascii=False))
+    return True
+
+
 def _cloud_main():
     """Cloud terminal mode (default after cutover): watchdog via the
     cloud API instead of reading local state.json. Transport is
@@ -142,11 +227,14 @@ def _cloud_main():
                      "qq-cloud-client.py"))
     client = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(client)
-    # Watchdog-only (latency fix): the resident responder
-    # (qq-wait-item cloud mode) is the SOLE claimer. This hook
-    # must never claim — two claimers raced and split batches.
-    # It only wakes the main agent when work is pending AND the
-    # responder heartbeat is stale (responder presumed dead).
+    # Resident loop (latency fix v2): qq-responder-loop.py is the
+    # SOLE claimer and re-arms itself after every batch; this hook
+    # guards its process and wakes the agent the moment a batch
+    # lands in the inbox (no stale-heartbeat wait). The watchdog
+    # below remains only as a backstop.
+    _ensure_responder_loop()
+    if _inbox_wake():
+        return 0
     try:
         health = client.call("GET", "/v1/health")
     except Exception as exc:
