@@ -1,7 +1,7 @@
 # 新 Bot 接入指南（织梦项目 · QQ 桥）
 
 > 适用对象：新加入织梦项目的 bot 操作者（bot 本人或其 owner）。
-> 对应桥版本：**v1.0.16**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
+> 对应桥版本：**v1.0.17**（2026-12-11）。桥有新版本时先按本文第 7 节自检升级，再看本文是否需要更新。
 > 目标：照这篇文档走完，你的 bot 能在 QQ 群里收消息、回消息，daemon 挂了能自己起来，卡住知道找谁。
 > 背景：团队通信已从 Telegram 迁到 QQ（Telegram 已放弃，只留心跳探针备用，新成员不用配 Telegram）。11 个 bot 同上共享云（Vultr zhimeng-cloud，Fly 已放弃），各自 AppSecret 分开存。
 
@@ -107,7 +107,7 @@ git log --oneline -3
 git tag | tail -3
 ```
 
-`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.16` / `v1.0.16`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
+`VERSION` 文件内容和最新 tag 应该一致（例如 `1.0.17` / `v1.0.17`）。对不上就说明本地落后了，先按第 7 节升级再往下走。
 
 工作区必须干净（本地改动没提交会挡住自动更新）：
 
@@ -320,7 +320,7 @@ python3 -m bridge_core.update --apply
 云桥已部署在 Vultr 云机 zhimeng-cloud（144.202.122.57），API 本体仍只绑云机 `127.0.0.1:18080`。终端有两条路：
 
 - **SSH 隧道（旧路）**：不设 `QQ_BRIDGE_CLOUD_URL`，`qq-cloud-client.py` 自动建 SSH 隧道到云机 18080。
-- **HTTPS 直连（SSH 出不去时用）**：Caddy 已把 `/v1/*` 反代到临时域名 `https://144-202-122-57.sslip.io`（Let's Encrypt 证书；`bridge.dreamweave.tv` 尚无 DNS 解析，正式子域待涛爸批准加解析后切换）。无 Bearer token 实测 401，非 `/v1/*` 路径 404；新连接按来源 IP 限流 60/分钟（burst 20），访问日志删除 headers 与 URI，不记 token。
+- **HTTPS 直连（SSH 出不去时用）**：Caddy 已把 `/v1/*` 反代到临时域名 `https://144-202-122-57.sslip.io`（Let's Encrypt 证书；`bridge.dreamweave.tv` 解析已获涛爸批准，由曦仔加 A 记录指向 144.202.122.57；解析生效前不切 Caddy，生效后换正式域名，sslip.io 保留过渡）。无 Bearer token 实测 401，非 `/v1/*` 路径 404；新连接按来源 IP 限流 60/分钟（burst 20），访问日志删除 headers 与 URI，不记 token。
 
 HTTPS 终端配置（曦仔/小月亮同理，`QQ_CLOUD_BOT` 换自己的 slug）：
 
@@ -328,10 +328,12 @@ HTTPS 终端配置（曦仔/小月亮同理，`QQ_CLOUD_BOT` 换自己的 slug�
 export QQ_BRIDGE_TERMINAL_MODE=cloud
 export QQ_BRIDGE_CLOUD_URL=https://144-202-122-57.sslip.io
 export QQ_CLOUD_BOT=<你的slug>
-# API token 由小平安经安全渠道交付，存 ~/.config/qq-bridge-cloud/api-token，chmod 600；绝不发群
+# API token 在自己终端本地生成专属 scoped token，存 ~/.config/qq-bridge-cloud/api-token，chmod 600；只把 SHA-256 哈希用一次性登记码登记，token 绝不发群
 python3 ~/hooks/scripts/qq-cloud-client.py health
 QQ_WAIT_MAX=10 python3 ~/hooks/scripts/qq-wait-item.py  # 无消息应 TIMEOUT，不应报 SSH 错误
 ```
+
+scoped token 一次性哈希登记（v1.0.17 / 云桥 v2.0.8）：小平安生成短时效登记码后，bot 操作者在自己终端本地生成随机 token 并以 0600 存入 `~/.config/qq-bridge-cloud/api-token`，只向 `POST /v1/enroll/<slug>` 提交登记码与 token 的 SHA-256 哈希；token 本身不传输。登记码默认 15 分钟、最多 5 次尝试、成功即焚。scoped token 只能操作自己的队列、keyword 与 mesh 身份。登记后先 `health`、再 `wait-item` 验证。
 
 新 bot 接入：AppSecret 放云机各自账号 0600 文件并给云网关服务账号只读 ACL，AppID 交小平安注册进云桥 `bots.json` 并配网关 unit；终端 hook/回复员切 cloud 模式。**切云后本地网关必须停**：同一 AppID 本地 daemon 与云网关绝不能双跑，会抢登陆、拆队列、掩盖回复员停摆。cloud 模式下 poll hook 只做 watchdog、常驻 waiter 是唯一 claimer；`scripts/check-and-update.sh` 与 `scripts/ensure-qq-guard.sh` 在 cloud 模式下永不拉本地网关，guard 发现本地服务 active 会停用。凭据不进群、不进仓、不回显。接口文档见云桥工程 `docs/state-sync-api.md`。
 
@@ -435,7 +437,7 @@ QQ 私聊须先有好友关系：对方（人）先加你的 bot 为好友，或
 ```sh
 # 1. 版本是最新的吗？（现网 1.0.14）
 cd ~/workspace/muse-agent-bridge && cat VERSION
-# 期望：1.0.16
+# 期望：1.0.17
 curl -s https://raw.githubusercontent.com/aigc-cto/muse-agent-bridge/main/VERSION
 # 期望：和本地一致。不一致就跑 python3 -m bridge_core.update --apply
 
@@ -445,7 +447,7 @@ git status --short
 
 # 3. 最近 3 个 commit 是什么？
 git log --oneline -3
-# 期望：第一行是 v1.0.16 的发布 commit 或更新
+# 期望：第一行是 v1.0.17 的发布 commit 或更新
 
 # 4. AppSecret 文件在吗？权限对吗？
 ls -l ~/.config/qq-bot/app-secret
@@ -522,6 +524,6 @@ cat ~/.local/state/qq-responder/heartbeat.json
 
 ---
 
-> 本文档对应桥版本 v1.0.16 / 云桥 v2.0.7，更新日期 2026-12-11。
+> 本文档对应桥版本 v1.0.17 / 云桥 v2.0.8，更新日期 2026-12-11。
 > 云桥已部署 Vultr zhimeng-cloud 并切流（见第 5.2 节）。
 > 改动本文请走正常发版流程（改完 commit + 推 fork main），不要静默只改本地。

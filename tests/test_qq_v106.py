@@ -317,6 +317,31 @@ class TestSendMention(unittest.TestCase):
         self.assertFalse(qq_adapter._already_mentions("<@!OTHER> hi", "MEMBER1"))
         self.assertFalse(qq_adapter._already_mentions("hi", None))
 
+    def test_with_mentions_dedupes_list_body_and_repeated_markers(self):
+        self.assertEqual(
+            qq_adapter._with_mentions(
+                "收到", ["MEMBER1", "MEMBER1", "MEMBER2"]),
+            "<@!MEMBER1> <@!MEMBER2> 收到")
+        self.assertEqual(
+            qq_adapter._with_mentions(
+                "<@!MEMBER1> 收到", ["MEMBER1"]),
+            "<@!MEMBER1> 收到")
+        self.assertEqual(
+            qq_adapter._with_mentions(
+                "<@!MEMBER1> <@MEMBER1> 收到", ["MEMBER1"]),
+            "<@!MEMBER1> 收到")
+
+    def test_labelled_reply_strips_hand_typed_sender_mention(self):
+        item = {"sender_name": "曦仔", "text": "云桥接入卡住了"}
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(
+                item, "@曦仔 @曦仔 收到"),
+            "回你上一条「云桥接入卡住了」：收到")
+        self.assertEqual(
+            qq_adapter._labelled_reply_text(
+                item, "<@!MEMBER1> @曦仔 收到"),
+            "<@!MEMBER1> 回你上一条「云桥接入卡住了」：收到")
+
 
 class TestSendFencedAutoMention(unittest.TestCase):
     """--send-fenced @'s the sender of the queued item."""

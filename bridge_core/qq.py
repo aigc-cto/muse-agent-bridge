@@ -363,17 +363,6 @@ def mention(openid: str) -> str:
     return f"<@!{openid}>"
 
 
-def _with_mentions(content: str, mentions) -> str:
-    """Prepend @ markers for the given openids to the content.
-    Empty/None mentions leave the content untouched."""
-    if not mentions:
-        return content
-    prefix = " ".join(mention(str(m)) for m in mentions if m)
-    if not prefix:
-        return content
-    return f"{prefix} {content}" if content else prefix
-
-
 def _already_mentions(text: str, openid: str) -> bool:
     """True when the text already @-mentions this openid, so the
     send layer must not add a second marker."""
@@ -381,6 +370,48 @@ def _already_mentions(text: str, openid: str) -> bool:
         return False
     oid = str(openid)
     return f"<@!{oid}>" in text or f"<@{oid}>" in text
+
+
+def _dedupe_mention_markers(content: str, openid: str) -> str:
+    """Keep only the first structured @ marker for ``openid``."""
+    seen = False
+    pattern = re.compile(r"<@!?" + re.escape(str(openid)) + r">")
+
+    def replace(match):
+        nonlocal seen
+        if seen:
+            return ""
+        seen = True
+        return match.group(0)
+
+    deduped = pattern.sub(replace, str(content or ""))
+    return re.sub(r"[ \t]{2,}", " ", deduped).strip() if seen else deduped
+
+
+def _with_mentions(content: str, mentions) -> str:
+    """Prepend each missing @ marker once.
+
+    Duplicate openids in ``mentions``, markers already present in
+    the body, and repeated markers in the body are all collapsed;
+    this prevents rendered replies such as ``@曦仔 @曦仔`` when the
+    agent text and the send layer both add the same mention.
+    """
+    if not mentions:
+        return content
+    unique = []
+    for raw in mentions:
+        openid = str(raw or "").strip()
+        if openid and openid not in unique:
+            unique.append(openid)
+    body = str(content or "")
+    for openid in unique:
+        body = _dedupe_mention_markers(body, openid)
+    missing = [openid for openid in unique
+               if not _already_mentions(body, openid)]
+    prefix = " ".join(mention(openid) for openid in missing)
+    if not prefix:
+        return body
+    return f"{prefix} {body}" if body else prefix
 
 
 def _reply_reference_snippet(item: dict | None) -> str:
@@ -412,6 +443,16 @@ def _reply_reference_snippet(item: dict | None) -> str:
 def _labelled_reply_text(item: dict | None, text: str) -> str:
     """Prefix ``text`` with the original-message label, once only."""
     body = str(text or "")
+    sender_name = str((item or {}).get("sender_name") or "").strip()
+    if sender_name:
+        # The send layer adds one structured @ for the sender. Drop
+        # leading hand-typed copies of that same @ (including after
+        # an existing structured marker) so it never renders twice.
+        textual = r"[@＠]\s*" + re.escape(sender_name) + r"[\s，：:、]*"
+        body = re.sub(r"^\s*(?:" + textual + r")+", "", body)
+        body = re.sub(
+            r"^(\s*(?:<@[^>]+>\s*)+)(?:" + textual + r")+",
+            r"\1", body)
     if re.match(r"^\s*(?:<@[^>]+>\s*)*回你(上一条|这条)|"
                 r"^\s*(?:<@[^>]+>\s*)*回「", body):
         return body
