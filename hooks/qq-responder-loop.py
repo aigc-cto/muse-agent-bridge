@@ -195,7 +195,7 @@ def renew_lease(batch):
     batch is terminal: auto-ack and re-arm immediately.
     """
     token = batch.get("claim_token")
-    ids = [str(it.get("external_id") or "")
+    ids = [str(it.get("external_id") or it.get("update_id") or "")
            for it in batch.get("items") or []]
     ids = [i for i in ids if i]
     if not token or not ids:
@@ -262,7 +262,7 @@ def ack_mesh(ids):
 
 
 def batch_key(batch):
-    ids = sorted(str(it.get("external_id") or "")
+    ids = sorted(str(it.get("external_id") or it.get("update_id") or "")
                  for it in batch.get("items") or [])
     mesh = sorted(str(m.get("id")) for m in
                   batch.get("bot_messages") or []

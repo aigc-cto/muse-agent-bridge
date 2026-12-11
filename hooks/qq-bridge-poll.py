@@ -113,17 +113,17 @@ def _filter_batch(store, batch_items):
         by_id = {}
         for it in state.get("queue", []):
             if isinstance(it, dict):
-                by_id[str(it.get("external_id") or "")] = it
+                by_id[str(it.get("external_id") or it.get("update_id") or "")] = it
         fresh = [
-            by_id[str(it.get("external_id") or "")]
+            by_id[str(it.get("external_id") or it.get("update_id") or "")]
             for it in batch_items
-            if str(it.get("external_id") or "") in by_id
+            if str(it.get("external_id") or it.get("update_id") or "") in by_id
         ]
         kept = qq_adapter.filter_context_no_reply(state, fresh)
-    kept_ids = {str(it.get("external_id") or "") for it in kept}
+    kept_ids = {str(it.get("external_id") or it.get("update_id") or "") for it in kept}
     return [
         it for it in batch_items
-        if str(it.get("external_id") or "") in kept_ids
+        if str(it.get("external_id") or it.get("update_id") or "") in kept_ids
     ]
 
 
@@ -225,7 +225,7 @@ def _inbox_wake():
                 batch = json.load(fh)
         except (OSError, ValueError):
             continue
-        ids = sorted(str(it.get("external_id") or "")
+        ids = sorted(str(it.get("external_id") or it.get("update_id") or "")
                      for it in batch.get("items") or [])
         mesh = sorted(str(m.get("id")) for m in
                       batch.get("bot_messages") or []
@@ -395,7 +395,7 @@ def main():
             kept = _filter_batch(store, batch_items)
             if not kept:
                 woken_now |= {
-                    str(it.get("external_id") or "") for it in batch_items
+                    str(it.get("external_id") or it.get("update_id") or "") for it in batch_items
                 }
                 continue
             batch = {"claim_token": token, "items": kept}
