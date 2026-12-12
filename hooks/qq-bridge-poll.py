@@ -142,18 +142,20 @@ def _ensure_responder_loop():
     state_dir = os.path.expanduser("~/.local/state/qq-responder")
     os.makedirs(os.path.join(state_dir, "inbox"), exist_ok=True)
     lock_path = os.path.join(state_dir, "loop.lock")
+    # Lock probe only. Root cause 2026-12-12: when the loop was
+    # alive flock NB raised, the handler closed fh, then LOCK_UN
+    # on the closed file raised ValueError (not OSError) and the
+    # poll crashed BEFORE _inbox_wake -- wakes only happened on
+    # the tick where the loop had just died (~6min cadence).
     try:
         fh = open(lock_path, "a+")
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            pass  # loop alive; still ensure supervisor below
-        try:
             fcntl.flock(fh, fcntl.LOCK_UN)
         except OSError:
-            pass
-        fh.close()
+            pass  # loop alive; still ensure supervisor below
+        finally:
+            fh.close()
     except OSError:
         return
     marker = os.path.join(state_dir, "supervisor.spawned")
@@ -231,7 +233,8 @@ def _inbox_wake():
                       batch.get("bot_messages") or []
                       if isinstance(m, dict))
         key = ",".join(ids) + "|" + ",".join(mesh)
-        if now - float(woken_keys.get(key) or 0) < 60:
+        rewake = 30 if _tier(name) == 0 else 180
+        if now - float(woken_keys.get(key) or 0) < rewake:
             continue  # duplicate wake dropped
         woken_keys = {k: v for k, v in woken_keys.items()
                       if now - float(v or 0) < 3600}
@@ -243,7 +246,7 @@ def _inbox_wake():
             pass
         break
     else:
-        return True  # all batches woken within 60s; stay quiet
+        return True  # all batches woken recently; stay quiet
     woken_marker = path + ".woken"
     try:
         with open(woken_marker, "w") as fh:
@@ -283,7 +286,10 @@ def _cloud_main():
     # guards its process and wakes the agent the moment a batch
     # lands in the inbox (no stale-heartbeat wait). The watchdog
     # below remains only as a backstop.
-    _ensure_responder_loop()
+    try:
+        _ensure_responder_loop()
+    except Exception as exc:  # ensure must never block the wake
+        print(f"qq poll: ensure failed: {exc!r}", file=sys.stderr)
     if _inbox_wake():
         return 0
     try:

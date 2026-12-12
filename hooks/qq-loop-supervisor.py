@@ -153,7 +153,21 @@ def ensure():
     return 0
 
 
+def _install_signal_logging():
+    """signal logging: record who kills us (loop died ~every
+    6min with no log line, 2026-12-12)."""
+    def _handler(signum, frame):
+        log("received signal %d; exiting" % signum)
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _handler)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
+    _install_signal_logging()
     if "--ensure" in sys.argv[1:]:
         return ensure()
     os.makedirs(STATE_DIR, exist_ok=True)

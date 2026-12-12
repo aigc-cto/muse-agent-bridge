@@ -69,6 +69,7 @@ all already-seen (ack lost last cycle) is acked and dropped
 without waking the agent again.
 """
 import fcntl
+import signal
 import json
 import os
 import subprocess
@@ -328,7 +329,21 @@ def _renew_thread(path, batch, deadline):
         time.sleep(RENEW_INTERVAL if result else 5.0)
 
 
+def _install_signal_logging():
+    """signal logging: record who kills us (loop died ~every
+    6min with no log line, 2026-12-12)."""
+    def _handler(signum, frame):
+        log("received signal %d; exiting" % signum)
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _handler)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
+    _install_signal_logging()
     os.makedirs(INBOX, exist_ok=True)
     lock_fh = open(LOCK, "w")
     try:
